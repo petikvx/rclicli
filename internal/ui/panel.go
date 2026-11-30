@@ -1,0 +1,263 @@
+package ui
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
+
+	"github.com/petikvx/rclicli/internal/rc"
+)
+
+// panel is one side of the commander.
+type panel struct {
+	loc      rc.Location
+	entries  []rc.Entry // includes a synthetic ".." entry when not at root
+	cursor   int
+	offset   int
+	selected map[string]bool
+	loading  bool
+	err      string
+	reqID    int // id of the last list request, to drop stale answers
+}
+
+func newPanel(loc rc.Location) *panel {
+	return &panel{loc: loc, selected: map[string]bool{}}
+}
+
+func (p *panel) atRoot() bool { return p.loc.Path == "" }
+
+func (p *panel) setEntries(list []rc.Entry, keepName string) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].IsDir != list[j].IsDir {
+			return list[i].IsDir
+		}
+		return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name)
+	})
+	p.entries = p.entries[:0]
+	if !p.atRoot() {
+		p.entries = append(p.entries, rc.Entry{Name: "..", IsDir: true})
+	}
+	p.entries = append(p.entries, list...)
+	// drop selections that no longer exist
+	names := map[string]bool{}
+	for _, e := range list {
+		names[e.Name] = true
+	}
+	for n := range p.selected {
+		if !names[n] {
+			delete(p.selected, n)
+		}
+	}
+	p.cursor = 0
+	if keepName != "" {
+		for i, e := range p.entries {
+			if e.Name == keepName {
+				p.cursor = i
+				break
+			}
+		}
+	}
+	p.clamp(0)
+}
+
+func (p *panel) current() (rc.Entry, bool) {
+	if p.cursor < 0 || p.cursor >= len(p.entries) {
+		return rc.Entry{}, false
+	}
+	return p.entries[p.cursor], true
+}
+
+// targets returns the selected entries, or the entry under the cursor if nothing is selected.
+func (p *panel) targets() []rc.Entry {
+	var out []rc.Entry
+	for _, e := range p.entries {
+		if p.selected[e.Name] && e.Name != ".." {
+			out = append(out, e)
+		}
+	}
+	if len(out) == 0 {
+		if e, ok := p.current(); ok && e.Name != ".." {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (p *panel) move(delta, height int) {
+	p.cursor += delta
+	p.clamp(height)
+}
+
+func (p *panel) clamp(height int) {
+	if p.cursor >= len(p.entries) {
+		p.cursor = len(p.entries) - 1
+	}
+	if p.cursor < 0 {
+		p.cursor = 0
+	}
+	if height <= 0 {
+		return
+	}
+	if p.cursor < p.offset {
+		p.offset = p.cursor
+	}
+	if p.cursor >= p.offset+height {
+		p.offset = p.cursor - height + 1
+	}
+	if p.offset < 0 {
+		p.offset = 0
+	}
+}
+
+func (p *panel) toggleSelect() {
+	e, ok := p.current()
+	if !ok || e.Name == ".." {
+		return
+	}
+	if p.selected[e.Name] {
+		delete(p.selected, e.Name)
+	} else {
+		p.selected[e.Name] = true
+	}
+}
+
+func humanSize(n int64) string {
+	if n < 0 {
+		return "?"
+	}
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%dB", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f%c", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func fit(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(s) > w {
+		return runewidth.Truncate(s, w, "…")
+	}
+	return runewidth.FillRight(s, w)
+}
+
+var (
+	borderActive   = lipgloss.Color("#5fafff")
+	borderInactive = lipgloss.Color("#585858")
+	dirStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#87afff")).Bold(true)
+	selStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd75f")).Bold(true)
+	cursorActive   = lipgloss.NewStyle().Background(lipgloss.Color("#005f87")).Foreground(lipgloss.Color("#ffffff"))
+	cursorInactive = lipgloss.NewStyle().Background(lipgloss.Color("#3a3a3a"))
+	dimStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#808080"))
+	errStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
+)
+
+// view renders the panel in a box of total size w x h.
+func (p *panel) view(w, h int, active bool) string {
+	innerW, innerH := w-2, h-2
+	if innerW < 1 || innerH < 1 {
+		return ""
+	}
+	p.clamp(innerH)
+
+	showDate := innerW >= 44
+	sizeW, dateW := 8, 16
+	nameW := innerW - sizeW - 1
+	if showDate {
+		nameW -= dateW + 1
+	}
+
+	lines := make([]string, 0, innerH)
+	switch {
+	case p.loading && len(p.entries) == 0:
+		lines = append(lines, dimStyle.Render(fit(" chargement…", innerW)))
+	case p.err != "":
+		lines = append(lines, errStyle.Render(fit(" "+p.err, innerW)))
+	case !p.loading && p.atRoot() && len(p.entries) == 0:
+		lines = append(lines, dimStyle.Render(fit(" (vide)", innerW)))
+	}
+	for i := p.offset; i < len(p.entries) && len(lines) < innerH; i++ {
+		e := p.entries[i]
+		name, size, date := e.Name, humanSize(e.Size), ""
+		if e.IsDir {
+			name += "/"
+			size = "<DIR>"
+		}
+		if e.Name == ".." {
+			size = "<UP>"
+		}
+		if !e.ModTime.IsZero() {
+			date = e.ModTime.Local().Format("2006-01-02 15:04")
+		}
+		mark := " "
+		if p.selected[e.Name] {
+			mark = "*"
+		}
+		line := mark + fit(name, nameW-1) + " " + fmt.Sprintf("%*s", sizeW, size)
+		if showDate {
+			line += " " + fit(date, dateW)
+		}
+		line = fit(line, innerW)
+		switch {
+		case i == p.cursor && active:
+			line = cursorActive.Render(line)
+		case i == p.cursor:
+			line = cursorInactive.Render(line)
+		case p.selected[e.Name]:
+			line = selStyle.Render(line)
+		case e.IsDir:
+			line = dirStyle.Render(line)
+		}
+		lines = append(lines, line)
+	}
+	for len(lines) < innerH {
+		lines = append(lines, strings.Repeat(" ", innerW))
+	}
+
+	color := borderInactive
+	if active {
+		color = borderActive
+	}
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(color).
+		Width(innerW).Height(innerH).
+		Render(strings.Join(lines, "\n"))
+
+	// put the location as title in the top border
+	title := " " + p.loc.String() + " "
+	if p.loading {
+		title += "⟳ "
+	}
+	if n := len(p.selected); n > 0 {
+		title += fmt.Sprintf("[%d sél.] ", n)
+	}
+	if max := innerW - 2; runewidth.StringWidth(title) > max && max > 2 {
+		// keep the end of the path, which is the most useful part
+		r := []rune(title)
+		for runewidth.StringWidth(string(r)) > max-1 {
+			r = r[1:]
+		}
+		title = "…" + string(r)
+	}
+	title = fit(title, innerW-2)
+	title = strings.TrimRight(title, " ") + " "
+	tStyle := lipgloss.NewStyle().Foreground(color).Bold(active)
+	boxLines := strings.Split(box, "\n")
+	bs := lipgloss.NewStyle().Foreground(color)
+	rest := innerW - 1 - runewidth.StringWidth(title)
+	if rest < 0 {
+		rest = 0
+	}
+	boxLines[0] = bs.Render("╭─") + tStyle.Render(title) + bs.Render(strings.Repeat("─", rest)+"╮")
+	return strings.Join(boxLines, "\n")
+}

@@ -1,0 +1,83 @@
+package rc
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestLocation(t *testing.T) {
+	cases := []struct {
+		in, cwd, want, fs, path string
+	}{
+		{"scw:bucket/dir/", "/x", "scw:bucket/dir", "scw:", "bucket/dir"},
+		{"scw:", "/x", "scw:", "scw:", ""},
+		{"/home/petik", "/x", "/home/petik", "/", "home/petik"},
+		{"sub/../a", "/home", "/home/a", "/", "home/a"},
+		{"/", "/x", "/", "/", ""},
+	}
+	for _, c := range cases {
+		l := ParseLocation(c.in, c.cwd)
+		if l.Fs != c.fs || l.Path != c.path || l.String() != c.want {
+			t.Errorf("ParseLocation(%q) = %+v (%s), want %s", c.in, l, l.String(), c.want)
+		}
+	}
+	l := Location{Fs: "/", Path: "home"}
+	if got := l.Join("a").String(); got != "/home/a" {
+		t.Errorf("Join = %s", got)
+	}
+	if got := l.Parent(); got.Path != "" || got.String() != "/" {
+		t.Errorf("Parent = %+v", got)
+	}
+	if got := (Location{Fs: "s3:", Path: "b/c"}).Parent().String(); got != "s3:b" {
+		t.Errorf("Parent = %s", got)
+	}
+}
+
+func TestClient(t *testing.T) {
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, _ := r.BasicAuth()
+		if u != "u" || p != "p" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		lastBody = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&lastBody)
+		switch r.URL.Path {
+		case "/operations/list":
+			_, _ = w.Write([]byte(`{"list":[{"Name":"a","Size":3,"IsDir":false},{"Name":"d","Size":-1,"IsDir":true}]}`))
+		case "/sync/copy":
+			_, _ = w.Write([]byte(`{"jobid":7}`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		}
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, User: "u", Pass: "p"}
+	ctx := context.Background()
+
+	list, err := c.List(ctx, Location{Fs: "scw:", Path: "b"})
+	if err != nil || len(list) != 2 || !list[1].IsDir {
+		t.Fatalf("List = %v, %v", list, err)
+	}
+	if lastBody["fs"] != "scw:" || lastBody["remote"] != "b" {
+		t.Errorf("List body = %v", lastBody)
+	}
+
+	id, err := c.CopyDir(ctx, Location{Fs: "/", Path: "a"}, Location{Fs: "scw:", Path: "b"})
+	if err != nil || id != 7 {
+		t.Fatalf("CopyDir = %d, %v", id, err)
+	}
+	if lastBody["srcFs"] != "/a" || lastBody["dstFs"] != "scw:b" || lastBody["_async"] != true {
+		t.Errorf("CopyDir body = %v", lastBody)
+	}
+
+	err = c.Mkdir(ctx, Location{Fs: "/", Path: "x"})
+	if e, ok := err.(*Error); !ok || e.Message != "boom" {
+		t.Errorf("Mkdir err = %v", err)
+	}
+}
