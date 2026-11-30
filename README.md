@@ -57,3 +57,7 @@ Au démarrage, rclicli lance `rclone rcd` sur un port local aléatoire, protég�
 - dialogue sync / bisync avec les options rclone (dry-run, filtres, transfers, checksum…)
 - renommage, visualisation de fichiers
 - dialogues affichés par-dessus les panneaux
+
+## Licence
+
+[MIT](LICENSE)
