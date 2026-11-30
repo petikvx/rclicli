@@ -140,6 +140,18 @@ func humanSize(n int64) string {
 	return fmt.Sprintf("%.1f%c", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+// fitLeft is like fit but keeps the end of the string (useful for paths).
+func fitLeft(s string, w int) string {
+	if w <= 1 || runewidth.StringWidth(s) <= w {
+		return fit(s, w)
+	}
+	r := []rune(s)
+	for runewidth.StringWidth(string(r)) > w-1 {
+		r = r[1:]
+	}
+	return "…" + string(r)
+}
+
 func fit(s string, w int) string {
 	if w <= 0 {
 		return ""

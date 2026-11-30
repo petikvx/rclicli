@@ -81,3 +81,13 @@ func TestClient(t *testing.T) {
 		t.Errorf("Mkdir err = %v", err)
 	}
 }
+
+func TestLogRing(t *testing.T) {
+	r := NewLogRing(3)
+	_, _ = r.Write([]byte("a\nb\npar"))
+	_, _ = r.Write([]byte("tial\nc\nd\n"))
+	lines, total := r.Lines()
+	if total != 5 || len(lines) != 3 || lines[0] != "partial" || lines[2] != "d" {
+		t.Errorf("lines=%v total=%d", lines, total)
+	}
+}

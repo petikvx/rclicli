@@ -219,6 +219,11 @@ func (c *Client) async(ctx context.Context, method string, params map[string]any
 	return out.JobID, err
 }
 
+// Async calls any rc method as an asynchronous job and returns its id.
+func (c *Client) Async(ctx context.Context, method string, params map[string]any) (int64, error) {
+	return c.async(ctx, method, params)
+}
+
 // DeleteFile deletes a single file asynchronously and returns the job id.
 func (c *Client) DeleteFile(ctx context.Context, loc Location) (int64, error) {
 	return c.async(ctx, "operations/deletefile", map[string]any{"fs": loc.Fs, "remote": loc.Path})

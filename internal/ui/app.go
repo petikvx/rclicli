@@ -24,6 +24,8 @@ const (
 	modeInput
 	modeJobs
 	modeHelp
+	modeSync
+	modeLogs
 )
 
 // Model is the root Bubble Tea model.
@@ -55,6 +57,11 @@ type Model struct {
 	jobs       map[int64]*job
 	jobCursor  int
 	jobPolling bool
+
+	// sync dialog and logs
+	syncForm  *syncForm
+	logs      *rc.LogRing
+	logScroll int
 }
 
 // New builds the model with the two initial locations.
@@ -123,6 +130,11 @@ func (m *Model) setStatus(s string, isErr bool) {
 	m.status, m.statusErr = s, isErr
 }
 
+// listHeight is the number of visible entries in a panel.
+func (m *Model) listHeight() int {
+	return m.panelHeight() - m.jobsPaneHeight() - 2
+}
+
 func (m *Model) panelHeight() int {
 	return m.height - 2 // status + key bar
 }
@@ -169,9 +181,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.errs) > 0 {
 			m.setStatus(strings.Join(msg.errs, " ; "), true)
 		} else if len(msg.started) > 0 {
-			m.setStatus(fmt.Sprintf("%d job(s) lancé(s) – F9 pour suivre", len(msg.started)), false)
+			m.setStatus(fmt.Sprintf("%d job(s) lancé(s) – j pour suivre", len(msg.started)), false)
 		}
 		return m, m.startPolling()
+
+	case logsTickMsg:
+		if m.mode == modeLogs {
+			return m, logsTick()
+		}
+		return m, nil
 
 	case jobsTickMsg:
 		ids := m.runningJobs()
@@ -200,9 +218,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if u.status.Finished {
 				finished = true
 				if !u.status.Success {
-					m.setStatus(fmt.Sprintf("job #%d: %s", u.id, u.status.Error), true)
+					msg := fmt.Sprintf("job #%d: %s – l pour les logs", u.id, u.status.Error)
+					if strings.HasPrefix(j.desc, "bisync") {
+						msg += " (1er lancement : cocher Resync dans s)"
+					}
+					m.setStatus(msg, true)
 				} else {
-					m.setStatus(fmt.Sprintf("job #%d terminé : %s", u.id, j.desc), false)
+					msg := fmt.Sprintf("job #%d terminé : %s", u.id, j.desc)
+					if strings.Contains(j.desc, "[dry-run]") {
+						msg = fmt.Sprintf("simulation #%d terminée – l pour voir ce qui serait fait", u.id)
+					}
+					m.setStatus(msg, false)
 				}
 			}
 		}
@@ -280,6 +306,10 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	case modeJobs:
 		return m.keyJobs(k)
+	case modeSync:
+		return m.keySync(k)
+	case modeLogs:
+		return m.keyLogs(k)
 	case modeHelp:
 		m.mode = modeNormal
 		return m, nil
@@ -289,27 +319,27 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	p := m.panels[m.active]
-	h := m.panelHeight() - 2
+	h := m.listHeight()
 	switch k.String() {
 	case "f10", "q":
 		return m, tea.Quit
 	case "tab", "shift+tab":
 		m.active = 1 - m.active
-	case "up", "k":
+	case "up":
 		p.move(-1, h)
-	case "down", "j":
+	case "down":
 		p.move(1, h)
 	case "pgup":
 		p.move(-h, h)
 	case "pgdown":
 		p.move(h, h)
-	case "home", "g":
+	case "home":
 		p.cursor = 0
 		p.clamp(h)
-	case "end", "G":
+	case "end":
 		p.cursor = len(p.entries) - 1
 		p.clamp(h)
-	case "enter", "right", "l":
+	case "enter", "right":
 		e, ok := p.current()
 		if !ok || !e.IsDir {
 			return m, nil
@@ -320,12 +350,12 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		p.loc = p.loc.Join(e.Name)
 		p.selected = map[string]bool{}
 		return m, m.load(m.active, "")
-	case "backspace", "left", "h":
+	case "backspace", "left":
 		return m, m.goParent(m.active)
 	case " ", "insert":
 		p.toggleSelect()
 		p.move(1, h)
-	case "*":
+	case "*", "a":
 		for _, e := range p.entries {
 			if e.Name == ".." {
 				continue
@@ -336,7 +366,7 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				p.selected[e.Name] = true
 			}
 		}
-	case "ctrl+r":
+	case "ctrl+r", "u":
 		return m, m.load(m.active, func() string { e, _ := p.current(); return e.Name }())
 	case "f2", "r":
 		m.mode = modePickRemote
@@ -364,7 +394,13 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		})
 	case "f8", "delete", "d":
 		return m, m.askDelete()
-	case "f9", "J":
+	case "f4", "s":
+		m.openSync()
+	case "f3", "l":
+		m.mode = modeLogs
+		m.logScroll = 0
+		return m, logsTick()
+	case "f9", "j":
 		m.mode = modeJobs
 		m.jobCursor = 0
 	case "f1", "?":
@@ -398,11 +434,11 @@ func (m *Model) keyPicker(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch k.String() {
 	case "esc", "q", "f2", "r":
 		m.mode = modeNormal
-	case "up", "k":
+	case "up":
 		if m.pickCursor > 0 {
 			m.pickCursor--
 		}
-	case "down", "j":
+	case "down":
 		if m.pickCursor < n-1 {
 			m.pickCursor++
 		}
@@ -424,13 +460,13 @@ func (m *Model) keyPicker(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) keyJobs(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	jobs := m.sortedJobs()
 	switch k.String() {
-	case "esc", "q", "f9", "J":
+	case "esc", "q", "f9", "j":
 		m.mode = modeNormal
-	case "up", "k":
+	case "up":
 		if m.jobCursor > 0 {
 			m.jobCursor--
 		}
-	case "down", "j":
+	case "down":
 		if m.jobCursor < len(jobs)-1 {
 			m.jobCursor++
 		}
@@ -576,14 +612,18 @@ func (m *Model) keyBar() string {
 	var keys [][2]string
 	switch m.mode {
 	case modeJobs:
-		keys = [][2]string{{"↑↓", "Choisir"}, {"s", "Stopper"}, {"x", "Purger finis"}, {"Esc", "Retour"}}
+		keys = [][2]string{{"↑↓", "Choisir"}, {"s", "Stopper"}, {"x", "Effacer finis"}, {"j/Esc", "Retour"}}
+	case modeLogs:
+		keys = [][2]string{{"↑↓", "Défiler"}, {"End", "Suivre"}, {"l/Esc", "Retour"}}
+	case modeSync:
+		keys = [][2]string{{"↑↓", "Choisir"}, {"Espace", "Changer"}, {"Entrée", "Éditer/Lancer"}, {"s/Esc", "Fermer"}}
 	default:
-		keys = [][2]string{{"F1", "Aide"}, {"F2", "Remote"}, {"F5", "Copier"}, {"F6", "Déplacer"},
-			{"F7", "Mkdir"}, {"F8", "Suppr"}, {"F9", "Jobs"}, {"F10", "Quitter"}}
+		keys = [][2]string{{"?", "Aide"}, {"r", "Remote"}, {"l", "Logs"}, {"s", "Sync"}, {"c", "Copier"}, {"m", "Déplacer"},
+			{"n", "Mkdir"}, {"d", "Suppr"}, {"j", "Jobs"}, {"q", "Quitter"}}
 	}
 	var parts []string
 	for _, k := range keys {
-		parts = append(parts, keyStyle.Render(k[0])+keyLabel.Render(k[1]))
+		parts = append(parts, keyStyle.Render(" "+k[0]+" ")+keyLabel.Render(" "+k[1]))
 	}
 	return strings.Join(parts, " ")
 }
@@ -594,7 +634,10 @@ func (m *Model) statusLine() string {
 	if m.statusErr {
 		st = errStyle
 	}
-	right := m.jobsSummary()
+	right := ""
+	if m.jobsPaneHeight() == 0 {
+		right = m.jobsSummary()
+	}
 	space := m.width - lipgloss.Width(right) - 1
 	if space < 0 {
 		space = 0
@@ -606,11 +649,15 @@ func (m *Model) View() string {
 	if m.width == 0 {
 		return "démarrage…"
 	}
-	h := m.panelHeight()
+	paneH := m.jobsPaneHeight()
+	h := m.panelHeight() - paneH
 	var body string
-	if m.mode == modeJobs {
+	switch m.mode {
+	case modeJobs:
 		body = m.jobsView(m.width, h)
-	} else {
+	case modeLogs:
+		body = m.logsView(m.width, h)
+	default:
 		lw := (m.width - 1) / 2
 		rw := m.width - 1 - lw
 		sep := sepStyle.Render(strings.TrimRight(strings.Repeat("┃\n", h), "\n"))
@@ -620,11 +667,20 @@ func (m *Model) View() string {
 			m.panels[1].view(rw, h, m.active == 1))
 	}
 
-	if d := m.dialog(); d != "" {
+	if m.mode == modeSync {
+		w := m.width - 4
+		if w > 100 {
+			w = 100
+		}
+		body = lipgloss.Place(m.width, h, lipgloss.Center, lipgloss.Center, m.syncView(w, h))
+	} else if d := m.dialog(); d != "" {
 		body = lipgloss.Place(m.width, h, lipgloss.Center, lipgloss.Center, d,
 			lipgloss.WithWhitespaceChars(" "))
 	}
 	bar := lipgloss.NewStyle().MaxWidth(m.width).Render(m.keyBar())
+	if paneH > 0 {
+		return lipgloss.JoinVertical(lipgloss.Left, body, m.jobsPane(m.width), m.statusLine(), bar)
+	}
 	return lipgloss.JoinVertical(lipgloss.Left, body, m.statusLine(), bar)
 }
 
@@ -681,18 +737,29 @@ func (m *Model) dialog() string {
 
 const helpText = `rclicli – commander rclone en mode texte
 
-Tab           changer de panneau
-↑↓ PgUp PgDn  se déplacer        Home/End  début/fin
-Entrée / →    ouvrir le dossier  ← / Retour arrière  dossier parent
-Espace / Ins  sélectionner       *  inverser la sélection
-F2 / r        choisir le remote (ou local) du panneau
-=             même emplacement dans l'autre panneau
-Ctrl+R        rafraîchir
-F5 / c        copier vers l'autre panneau
-F6 / m        déplacer vers l'autre panneau
-F7 / n        créer un dossier
-F8 / d / Suppr supprimer
-F9 / J        jobs (progression, s = stopper)
-F10 / q       quitter
+Navigation
+  Tab             changer de panneau
+  ↑↓ PgUp PgDn    se déplacer       Home/End  début/fin
+  Entrée / →      ouvrir le dossier
+  ← / Ret. arr.   dossier parent
+  Espace / Ins    sélectionner      a / *  inverser la sélection
+
+Actions
+  r   choisir le remote (ou local) du panneau
+  c   copier vers l'autre panneau
+  m   déplacer vers l'autre panneau
+  n   nouveau dossier
+  d   supprimer (ou Suppr)
+  s   sync / copy / bisync avec options
+  =   même emplacement dans l'autre panneau
+  u   rafraîchir
+
+Vues
+  j   jobs (progression ; s = stopper, x = effacer les finis)
+  l   logs de rclone (résultat des dry-run)
+  ?   cette aide
+  q   quitter
+
+Les touches F1–F10 façon Midnight Commander marchent aussi.
 
 (une touche pour fermer)`

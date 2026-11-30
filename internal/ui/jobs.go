@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/petikvx/rclicli/internal/rc"
 )
@@ -150,7 +151,16 @@ func (m *Model) jobsView(w, h int) string {
 		if barW > 40 {
 			barW = 40
 		}
-		lines = append(lines, "      "+progressBar(j.percent(), barW)+" "+info)
+		if j.status.Finished {
+			// no progress bar for a finished job: just what was done and how long it took
+			info = "durée " + fmtDuration(j.status.Duration)
+			if j.stats.TotalTransfers > 0 || j.stats.Bytes > 0 {
+				info = fmt.Sprintf("%s transférés, %d fichier(s), %s", humanSize(j.stats.Bytes), j.stats.Transfers, info)
+			}
+			lines = append(lines, dimStyle.Render("      "+info))
+		} else {
+			lines = append(lines, "      "+progressBar(j.percent(), barW)+" "+info)
+		}
 		if j.status.Error != "" {
 			lines = append(lines, errStyle.Render(fit("      "+j.status.Error, innerW)))
 		}
@@ -185,4 +195,133 @@ func (m *Model) jobsSummary() string {
 		pct = int(bytes * 100 / total)
 	}
 	return fmt.Sprintf("%d job(s) actif(s) %d%% %s/s", len(run), pct, humanSize(int64(speed)))
+}
+
+// ---- bottom jobs pane, always visible under the panels when there are jobs ----
+
+// jobsPaneCap is the maximum number of content lines of the bottom pane.
+func (m *Model) jobsPaneCap() int {
+	c := m.panelHeight() / 3
+	if c < 3 {
+		c = 3
+	}
+	if c > 12 {
+		c = 12
+	}
+	return c
+}
+
+func fmtDuration(sec float64) string {
+	d := time.Duration(sec * float64(time.Second))
+	switch {
+	case d < time.Second:
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	case d < time.Minute:
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	default:
+		return d.Round(time.Second).String()
+	}
+}
+
+// jobsPaneLines builds the content lines of the bottom pane, most useful first:
+// running jobs (with their files in transfer as long as there is room), then
+// the most recent finished jobs.
+func (m *Model) jobsPaneLines(innerW, maxLines int) []string {
+	var running, finished []*job
+	for _, j := range m.sortedJobs() {
+		if j.status.Finished {
+			finished = append(finished, j)
+		} else {
+			running = append(running, j)
+		}
+	}
+	// room for files under running jobs: keep up to 2 lines for finished jobs
+	keepFinished := len(finished)
+	if keepFinished > 2 {
+		keepFinished = 2
+	}
+	fileBudget := maxLines - len(running) - keepFinished
+	runStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#ffd75f"))
+	okStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#87d787"))
+
+	var lines []string
+	for _, j := range running {
+		right := fmt.Sprintf(" %3d%% %s/%s %s/s ETA %s %d/%d",
+			j.percent(), humanSize(j.stats.Bytes), humanSize(j.stats.TotalBytes),
+			humanSize(int64(j.stats.Speed)), fmtETA(j.stats.ETA),
+			j.stats.Transfers, j.stats.TotalTransfers)
+		barW := 20
+		head := fmt.Sprintf("▶ #%d ", j.id)
+		descW := innerW - runewidth.StringWidth(head) - len([]rune(right)) - barW - 1
+		if descW < 20 {
+			descW += barW + 1
+			barW = 0
+		}
+		line := runStyle.Render(head+fit(j.desc, descW)) + " "
+		if barW > 0 {
+			line += progressBar(j.percent(), barW)
+		}
+		lines = append(lines, line+right)
+		for _, t := range j.stats.Transferring {
+			if fileBudget <= 0 {
+				break
+			}
+			fileBudget--
+			lines = append(lines, dimStyle.Render(fit(fmt.Sprintf("     %3d%% %s/s  %s", t.Percentage, humanSize(int64(t.Speed)), t.Name), innerW)))
+		}
+	}
+	for _, j := range finished {
+		if len(lines) >= maxLines {
+			break
+		}
+		head := fmt.Sprintf("✓ #%d ", j.id)
+		st := okStyle
+		right := " — " + fmtDuration(j.status.Duration)
+		if !j.status.Success {
+			head = fmt.Sprintf("✗ #%d ", j.id)
+			st = errStyle
+			right = " — " + j.status.Error
+		}
+		rw := runewidth.StringWidth(right)
+		if rw > innerW/2 {
+			right = fit(right, innerW/2)
+			rw = innerW / 2
+		}
+		descW := innerW - runewidth.StringWidth(head) - rw
+		lines = append(lines, st.Render(fit(head+fit(j.desc, descW)+right, innerW)))
+	}
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	return lines
+}
+
+// jobsPaneHeight returns the total height of the bottom pane (0 if hidden).
+func (m *Model) jobsPaneHeight() int {
+	if len(m.jobs) == 0 || m.mode == modeJobs || m.mode == modeLogs {
+		return 0
+	}
+	return len(m.jobsPaneLines(m.width-2, m.jobsPaneCap())) + 2
+}
+
+func (m *Model) jobsPane(w int) string {
+	innerW := w - 2
+	lines := m.jobsPaneLines(innerW, m.jobsPaneCap())
+	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(borderInactive).
+		Width(innerW).Render(strings.Join(lines, "\n"))
+	title := " Jobs "
+	if s := m.jobsSummary(); s != "" {
+		title += "· " + s + " "
+	}
+	title += "· j : détails, stop "
+	title = fit(title, innerW-2)
+	title = strings.TrimRight(title, " ") + " "
+	rest := innerW - 1 - runewidth.StringWidth(title)
+	if rest < 0 {
+		rest = 0
+	}
+	bs := lipgloss.NewStyle().Foreground(borderInactive)
+	bl := strings.Split(box, "\n")
+	bl[0] = bs.Render("╭─") + jobStyle.Render(title) + bs.Render(strings.Repeat("─", rest)+"╮")
+	return strings.Join(bl, "\n")
 }

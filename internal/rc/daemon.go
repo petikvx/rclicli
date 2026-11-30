@@ -1,7 +1,6 @@
 package rc
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,7 +16,7 @@ import (
 type Daemon struct {
 	Client *Client
 	cmd    *exec.Cmd
-	stderr *bytes.Buffer
+	Logs   *LogRing
 	done   chan struct{}
 	once   sync.Once
 }
@@ -61,8 +60,8 @@ func Start(ctx context.Context, opt StartOptions) (*Daemon, error) {
 		args = append(args, "--config", opt.Config)
 	}
 	cmd := exec.Command(bin, args...)
-	stderr := &bytes.Buffer{}
-	cmd.Stderr = stderr
+	logs := NewLogRing(2000)
+	cmd.Stderr = logs
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("lancement de %s: %w", bin, err)
 	}
@@ -73,9 +72,9 @@ func Start(ctx context.Context, opt StartOptions) (*Daemon, error) {
 			Pass:    pass,
 			HTTP:    &http.Client{},
 		},
-		cmd:    cmd,
-		stderr: stderr,
-		done:   make(chan struct{}),
+		cmd:  cmd,
+		Logs: logs,
+		done: make(chan struct{}),
 	}
 	go func() { _ = cmd.Wait(); close(d.done) }()
 
@@ -83,7 +82,7 @@ func Start(ctx context.Context, opt StartOptions) (*Daemon, error) {
 	for {
 		select {
 		case <-d.done:
-			return nil, fmt.Errorf("rclone rcd s'est arrêté: %s", stderr.String())
+			return nil, fmt.Errorf("rclone rcd s'est arrêté: %s", logs.String())
 		default:
 		}
 		pctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)

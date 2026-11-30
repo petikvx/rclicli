@@ -10,7 +10,7 @@ Chaque panneau affiche un remote rclone (S3, Drive, Mega, SFTP…) ou le disque 
 │ a.jpg               2.1M  │┃│ notes.txt           4K   │
 ╰───────────────────────────╯┃╰──────────────────────────╯
  1 job(s) actif(s) 43% 12.0M/s
-F1Aide F2Remote F5Copier F6Déplacer F7Mkdir F8Suppr F9Jobs F10Quitter
+ ?  Aide  r  Remote  l  Logs  s  Sync  c  Copier  m  Déplacer  n  Mkdir  d  Suppr  j  Jobs  q  Quitter
 ```
 
 ## Installation
@@ -35,26 +35,46 @@ rclicli --rclone /chemin/vers/rclone # autre binaire rclone
 | Touche | Action |
 |---|---|
 | `Tab` | changer de panneau |
-| `Entrée` / `←` `Retour arrière` | ouvrir un dossier / remonter |
-| `Espace` / `Ins`, `*` | sélectionner / inverser la sélection |
-| `F2` / `r` | choisir le remote du panneau (avec son type) ou le disque local |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | se déplacer |
+| `Entrée` / `→` | ouvrir un dossier |
+| `←` / `Retour arrière` | dossier parent |
+| `Espace` / `Ins` | sélectionner |
+| `a` / `*` | inverser la sélection |
+| `r` | choisir le remote du panneau (avec son type) ou le disque local |
+| `c` | copier vers l'autre panneau |
+| `m` | déplacer vers l'autre panneau |
+| `n` | nouveau dossier |
+| `d` / `Suppr` | supprimer (dossiers : avec tout leur contenu) |
+| `s` | dialogue copy / sync / bisync avec options |
 | `=` | même emplacement dans l'autre panneau |
-| `F5` / `c` | copier vers l'autre panneau |
-| `F6` / `m` | déplacer vers l'autre panneau |
-| `F7` / `n` | créer un dossier |
-| `F8` / `d` | supprimer (dossiers : avec tout leur contenu) |
-| `F9` / `J` | jobs : progression, vitesse, ETA ; `s` stoppe, `x` efface les terminés |
-| `Ctrl+R` | rafraîchir |
-| `F1` / `?` | aide |
-| `F10` / `q` | quitter |
+| `u` | rafraîchir |
+| `j` | jobs : progression, vitesse, ETA ; `s` stoppe, `x` efface les terminés |
+| `l` | logs de rclone (résultat détaillé des dry-run, erreurs) |
+| `?` | aide |
+| `q` | quitter |
+
+Les touches `F1`–`F10` façon Midnight Commander fonctionnent aussi.
+
+## Sync / bisync (`s`)
+
+Le dialogue prend le panneau actif comme source et l'autre comme destination (`⇄` pour inverser). Options disponibles :
+
+- **mode** : `copy`, `sync` (la destination devient identique à la source) ou `bisync` (synchronisation dans les deux sens)
+- **dry-run**, coché par défaut : on voit dans les logs (`l`) ce qui serait copié ou supprimé, sans rien toucher
+- **comparaison** : `--checksum`, `--size-only`, `--ignore-existing`, `--update`
+- **performances** : `--transfers`, `--checkers`
+- **filtres** : `--include`, `--exclude`, `--max-age`, `--min-size`, `--max-size`, `--create-empty-src-dirs`
+- **sync** : `--delete-after|during|before`, `--delete-excluded`, `--track-renames`, `--max-delete`, `--backup-dir`
+- **bisync** : `--resync` (obligatoire au premier lancement), `--conflict-resolve`, `--max-delete` (%), `--force`, `--resilient`, `--check-access`
+
+La commande `rclone` équivalente s'affiche en direct sous le formulaire. Un sync ou un bisync réel (sans dry-run) demande une confirmation.
 
 ## Fonctionnement
 
-Au démarrage, rclicli lance `rclone rcd` sur un port local aléatoire, protégé par un identifiant/mot de passe générés à chaque lancement, et pilote rclone via son [API rc](https://rclone.org/rc/). Les transferts tournent en jobs asynchrones suivis dans la vue `F9`. Le démon est arrêté à la sortie.
+Au démarrage, rclicli lance `rclone rcd` sur un port local aléatoire, protégé par un identifiant/mot de passe générés à chaque lancement, et pilote rclone via son [API rc](https://rclone.org/rc/). Les transferts tournent en jobs asynchrones, affichés en direct dans la zone **Jobs** en bas de l'écran (progression, vitesse, ETA, fichiers en cours) ; `j` ouvre la vue détaillée pour stopper un job ou effacer les terminés. Le démon est arrêté à la sortie.
 
 ## Feuille de route
 
-- dialogue sync / bisync avec les options rclone (dry-run, filtres, transfers, checksum…)
 - renommage, visualisation de fichiers
 - dialogues affichés par-dessus les panneaux
 

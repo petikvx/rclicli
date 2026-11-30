@@ -41,6 +41,7 @@ func main() {
 	defer d.Stop()
 
 	m := ui.New(d.Client, rc.ParseLocation(left, cwd), rc.ParseLocation(right, cwd))
+	m.SetLogs(d.Logs)
 	if _, err := tea.NewProgram(m, tea.WithAltScreen()).Run(); err != nil {
 		d.Stop()
 		fmt.Fprintln(os.Stderr, "erreur :", err)
