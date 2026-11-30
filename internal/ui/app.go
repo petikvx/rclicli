@@ -108,7 +108,7 @@ func ctx() (context.Context, context.CancelFunc) {
 }
 
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(m.load(0, ""), m.load(1, ""))
+	return tea.Batch(m.load(0, ""), m.load(1, ""), m.loadRemotes())
 }
 
 func (m *Model) load(i int, keep string) tea.Cmd {
@@ -123,6 +123,16 @@ func (m *Model) load(i int, keep string) tea.Cmd {
 		defer cancel()
 		list, err := c.List(cx, loc)
 		return listedMsg{panel: i, reqID: id, entries: list, keep: keep, err: err}
+	}
+}
+
+func (m *Model) loadRemotes() tea.Cmd {
+	c := m.client
+	return func() tea.Msg {
+		cx, cancel := ctx()
+		defer cancel()
+		r, err := c.ListRemotesInfo(cx)
+		return remotesMsg{remotes: r, err: err}
 	}
 }
 
@@ -168,7 +178,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case remotesMsg:
 		if msg.err != nil {
 			m.setStatus(msg.err.Error(), true)
-			m.mode = modeNormal
+			if m.mode == modePickRemote {
+				m.mode = modeNormal
+			}
 			return m, nil
 		}
 		m.remotes = msg.remotes
@@ -237,6 +249,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.refreshBoth())
 		}
 		return m, tea.Batch(cmds...)
+
+	case renamedMsg:
+		return m, m.onRenamed(msg)
 
 	case doneMsg:
 		if msg.err != nil {
@@ -372,13 +387,7 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modePickRemote
 		m.pickTarget = m.active
 		m.pickCursor = 0
-		c := m.client
-		return m, func() tea.Msg {
-			cx, cancel := ctx()
-			defer cancel()
-			r, err := c.ListRemotesInfo(cx)
-			return remotesMsg{remotes: r, err: err}
-		}
+		return m, m.loadRemotes()
 	case "f5", "c":
 		return m, m.askTransfer(false)
 	case "f6", "m":
@@ -392,6 +401,8 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return doneMsg{msg: "dossier créé : " + loc.String(), err: c.Mkdir(cx, loc)}
 			}
 		})
+	case "e", "shift+f6":
+		return m, m.askRename()
 	case "f8", "delete", "d":
 		return m, m.askDelete()
 	case "f4", "s":
@@ -618,7 +629,7 @@ func (m *Model) keyBar() string {
 	case modeSync:
 		keys = [][2]string{{"↑↓", "Choisir"}, {"Espace", "Changer"}, {"Entrée", "Éditer/Lancer"}, {"s/Esc", "Fermer"}}
 	default:
-		keys = [][2]string{{"?", "Aide"}, {"r", "Remote"}, {"l", "Logs"}, {"s", "Sync"}, {"c", "Copier"}, {"m", "Déplacer"},
+		keys = [][2]string{{"?", "Aide"}, {"r", "Remote"}, {"l", "Logs"}, {"s", "Sync"}, {"c", "Copier"}, {"m", "Déplacer"}, {"e", "Renommer"},
 			{"n", "Mkdir"}, {"d", "Suppr"}, {"j", "Jobs"}, {"q", "Quitter"}}
 	}
 	var parts []string
@@ -748,6 +759,7 @@ Actions
   r   choisir le remote (ou local) du panneau
   c   copier vers l'autre panneau
   m   déplacer vers l'autre panneau
+  e   renommer
   n   nouveau dossier
   d   supprimer (ou Suppr)
   s   sync / copy / bisync avec options

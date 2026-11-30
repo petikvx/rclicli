@@ -43,6 +43,7 @@ rclicli --rclone /chemin/vers/rclone # autre binaire rclone
 | `r` | choisir le remote du panneau (avec son type) ou le disque local |
 | `c` | copier vers l'autre panneau |
 | `m` | déplacer vers l'autre panneau |
+| `e` | renommer le fichier ou dossier sous le curseur |
 | `n` | nouveau dossier |
 | `d` / `Suppr` | supprimer (dossiers : avec tout leur contenu) |
 | `s` | dialogue copy / sync / bisync avec options |
@@ -75,7 +76,7 @@ Au démarrage, rclicli lance `rclone rcd` sur un port local aléatoire, protég�
 
 ## Feuille de route
 
-- renommage, visualisation de fichiers
+- visualisation de fichiers
 - dialogues affichés par-dessus les panneaux
 
 ## Licence

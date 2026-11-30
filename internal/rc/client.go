@@ -248,6 +248,13 @@ func (c *Client) MoveFile(ctx context.Context, src, dst Location) (int64, error)
 	})
 }
 
+// RenameFile moves one file synchronously (used for renames in the same directory).
+func (c *Client) RenameFile(ctx context.Context, src, dst Location) error {
+	return c.Call(ctx, "operations/movefile", map[string]any{
+		"srcFs": src.Fs, "srcRemote": src.Path, "dstFs": dst.Fs, "dstRemote": dst.Path,
+	}, nil)
+}
+
 // CopyDir copies the content of src into dst asynchronously.
 func (c *Client) CopyDir(ctx context.Context, src, dst Location) (int64, error) {
 	return c.async(ctx, "sync/copy", map[string]any{"srcFs": src.String(), "dstFs": dst.String()})
