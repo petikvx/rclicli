@@ -91,3 +91,15 @@ func TestLogRing(t *testing.T) {
 		t.Errorf("lines=%v total=%d", lines, total)
 	}
 }
+
+func TestLogRingSeparateStreams(t *testing.T) {
+	r := NewLogRing(10)
+	out, err := r.Writer(), r.Writer()
+	_, _ = out.Write([]byte("stdout-partial"))
+	_, _ = err.Write([]byte("stderr-line\n"))
+	_, _ = out.Write([]byte("-done\n"))
+	lines, total := r.Lines()
+	if total != 2 || len(lines) != 2 || lines[0] != "stderr-line" || lines[1] != "stdout-partial-done" {
+		t.Fatalf("lines=%v total=%d", lines, total)
+	}
+}

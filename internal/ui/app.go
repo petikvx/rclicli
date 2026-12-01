@@ -48,10 +48,12 @@ type Model struct {
 	pickHomePath string
 
 	// confirm / input dialogs
-	dialogText string
-	onConfirm  func() tea.Cmd
-	input      textinput.Model
-	onInput    func(string) tea.Cmd
+	dialogText  string
+	onConfirm   func() tea.Cmd
+	confirmBack mode // mode restored when a confirm dialog is declined
+	quitArmed   bool // confirm dialog is the "quit while jobs are running" one
+	input       textinput.Model
+	onInput     func(string) tea.Cmd
 
 	// jobs
 	jobs       map[int64]*job
@@ -287,12 +289,25 @@ func (m *Model) refreshBoth() tea.Cmd {
 
 func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if k.String() == "ctrl+c" {
-		return m, tea.Quit
+		if m.quitArmed {
+			return m, tea.Quit
+		}
+		return m.requestQuit()
 	}
 	switch m.mode {
 	case modePickRemote:
 		return m.keyPicker(k)
 	case modeConfirm:
+		if m.quitArmed {
+			switch k.String() {
+			case "y", "o", "enter", "q", "f10":
+				m.quitArmed = false
+				return m, tea.Quit
+			case "n", "esc":
+				m.declineConfirm()
+			}
+			return m, nil
+		}
 		switch k.String() {
 		case "y", "o", "enter":
 			m.mode = modeNormal
@@ -300,7 +315,7 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.onConfirm()
 			}
 		case "n", "esc", "q":
-			m.mode = modeNormal
+			m.declineConfirm()
 		}
 		return m, nil
 	case modeInput:
@@ -337,7 +352,7 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	h := m.listHeight()
 	switch k.String() {
 	case "f10", "q":
-		return m, tea.Quit
+		return m.requestQuit()
 	case "tab", "shift+tab":
 		m.active = 1 - m.active
 	case "up":
@@ -505,6 +520,39 @@ func (m *Model) keyJobs(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) askConfirm(text string, f func() tea.Cmd) {
 	m.dialogText, m.onConfirm, m.mode = text, f, modeConfirm
+	m.confirmBack = modeNormal
+	m.quitArmed = false
+}
+
+func (m *Model) declineConfirm() {
+	m.mode = m.confirmBack
+	m.quitArmed = false
+	m.onConfirm = nil
+}
+
+// requestQuit leaves at once when nothing is running. Otherwise it asks,
+// because stopping the interface also stops the rclone daemon and its jobs.
+// Cancelling returns to the screen the user was on. A second Ctrl+C,
+// or q / F10 on that dialog, quits anyway.
+func (m *Model) requestQuit() (tea.Model, tea.Cmd) {
+	n := len(m.runningJobs())
+	if n == 0 || m.quitArmed {
+		return m, tea.Quit
+	}
+	back := m.mode
+	if back == modeConfirm {
+		back = modeNormal
+	}
+	var text string
+	if n == 1 {
+		text = "1 job en cours.\nQuitter l'interrompt.\n\nQuitter quand même ?"
+	} else {
+		text = fmt.Sprintf("%d jobs en cours.\nQuitter les interrompt.\n\nQuitter quand même ?", n)
+	}
+	m.askConfirm(text, func() tea.Cmd { return tea.Quit })
+	m.quitArmed = true
+	m.confirmBack = back
+	return m, nil
 }
 
 func (m *Model) askInput(text, value string, f func(string) tea.Cmd) {
@@ -656,37 +704,68 @@ func (m *Model) statusLine() string {
 	return st.Render(fit(" "+left, space)) + " " + jobStyle.Render(right)
 }
 
+// fullScreen is the jobs or logs view, which replaces the panels. A confirm
+// opened from there (quitting while a job runs) stays on that view.
+func (m *Model) fullScreen() bool {
+	if m.mode == modeJobs || m.mode == modeLogs {
+		return true
+	}
+	return m.mode == modeConfirm && (m.confirmBack == modeJobs || m.confirmBack == modeLogs)
+}
+
+func (m *Model) panelsBody(h int) string {
+	if h < 1 || m.width < 3 {
+		return ""
+	}
+	lw := (m.width - 1) / 2
+	rw := m.width - 1 - lw
+	sep := sepStyle.Render(strings.TrimRight(strings.Repeat("┃\n", h), "\n"))
+	return lipgloss.JoinHorizontal(lipgloss.Top,
+		m.panels[0].view(lw, h, m.active == 0),
+		sep,
+		m.panels[1].view(rw, h, m.active == 1))
+}
+
+// floating is the dialog drawn over the current screen. Jobs and logs stay
+// full screen; every other box keeps the panels visible around it.
+func (m *Model) floating(maxH int) string {
+	switch m.mode {
+	case modeSync:
+		w := m.width - 4
+		if w > 100 {
+			w = 100
+		}
+		if w < 1 {
+			w = 1
+		}
+		return m.syncView(w, maxH)
+	case modeJobs, modeLogs, modeNormal:
+		return ""
+	default:
+		return m.dialog()
+	}
+}
+
 func (m *Model) View() string {
 	if m.width == 0 {
 		return "démarrage…"
 	}
 	paneH := m.jobsPaneHeight()
 	h := m.panelHeight() - paneH
-	var body string
-	switch m.mode {
-	case modeJobs:
-		body = m.jobsView(m.width, h)
-	case modeLogs:
-		body = m.logsView(m.width, h)
-	default:
-		lw := (m.width - 1) / 2
-		rw := m.width - 1 - lw
-		sep := sepStyle.Render(strings.TrimRight(strings.Repeat("┃\n", h), "\n"))
-		body = lipgloss.JoinHorizontal(lipgloss.Top,
-			m.panels[0].view(lw, h, m.active == 0),
-			sep,
-			m.panels[1].view(rw, h, m.active == 1))
+	if h < 1 {
+		h = 1
 	}
-
-	if m.mode == modeSync {
-		w := m.width - 4
-		if w > 100 {
-			w = 100
-		}
-		body = lipgloss.Place(m.width, h, lipgloss.Center, lipgloss.Center, m.syncView(w, h))
-	} else if d := m.dialog(); d != "" {
-		body = lipgloss.Place(m.width, h, lipgloss.Center, lipgloss.Center, d,
-			lipgloss.WithWhitespaceChars(" "))
+	var body string
+	switch {
+	case m.fullScreen() && (m.mode == modeLogs || (m.mode == modeConfirm && m.confirmBack == modeLogs)):
+		body = m.logsView(m.width, h)
+	case m.fullScreen():
+		body = m.jobsView(m.width, h)
+	default:
+		body = m.panelsBody(h)
+	}
+	if fg := m.floating(h); fg != "" {
+		body = overlayCenter(body, fg, m.width, h)
 	}
 	bar := lipgloss.NewStyle().MaxWidth(m.width).Render(m.keyBar())
 	if paneH > 0 {
@@ -702,7 +781,11 @@ func (m *Model) dialog() string {
 	}
 	switch m.mode {
 	case modeConfirm:
-		return dialogBox.Width(w).Render(m.dialogText + "\n\n" + keyStyle.Render("o/Entrée") + " oui   " + keyStyle.Render("n/Esc") + " non")
+		keys := keyStyle.Render("o/Entrée") + " oui   " + keyStyle.Render("n/Esc") + " non"
+		if m.quitArmed {
+			keys = keyStyle.Render("o/q/Ctrl+C") + " quitter   " + keyStyle.Render("n/Esc") + " rester"
+		}
+		return dialogBox.Width(w).Render(m.dialogText + "\n\n" + keys)
 	case modeInput:
 		m.input.Width = w - 8
 		return dialogBox.Width(w).Render(m.dialogText + "\n\n" + m.input.View() + "\n\n" + dimStyle.Render("Entrée valider · Esc annuler"))
@@ -770,7 +853,7 @@ Vues
   j   jobs (progression ; s = stopper, x = effacer les finis)
   l   logs de rclone (résultat des dry-run)
   ?   cette aide
-  q   quitter
+  q   quitter (demande confirmation s'il reste des jobs)
 
 Les touches F1–F10 façon Midnight Commander marchent aussi.
 

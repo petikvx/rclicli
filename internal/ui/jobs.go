@@ -298,7 +298,7 @@ func (m *Model) jobsPaneLines(innerW, maxLines int) []string {
 
 // jobsPaneHeight returns the total height of the bottom pane (0 if hidden).
 func (m *Model) jobsPaneHeight() int {
-	if len(m.jobs) == 0 || m.mode == modeJobs || m.mode == modeLogs {
+	if len(m.jobs) == 0 || m.fullScreen() {
 		return 0
 	}
 	return len(m.jobsPaneLines(m.width-2, m.jobsPaneCap())) + 2

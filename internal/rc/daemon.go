@@ -61,7 +61,10 @@ func Start(ctx context.Context, opt StartOptions) (*Daemon, error) {
 	}
 	cmd := exec.Command(bin, args...)
 	logs := NewLogRing(2000)
-	cmd.Stderr = logs
+	// stdout and stderr each keep their own partial line, then share the ring
+	// so a stray rclone message cannot paint over the interface.
+	cmd.Stdout = logs.Writer()
+	cmd.Stderr = logs.Writer()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("lancement de %s: %w", bin, err)
 	}

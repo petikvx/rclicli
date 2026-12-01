@@ -77,7 +77,6 @@ Au démarrage, rclicli lance `rclone rcd` sur un port local aléatoire, protég�
 ## Feuille de route
 
 - visualisation de fichiers
-- dialogues affichés par-dessus les panneaux
 
 ## Licence
 
