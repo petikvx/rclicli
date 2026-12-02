@@ -13,15 +13,23 @@ import (
 	"github.com/petikvx/rclicli/internal/ui"
 )
 
+// version is set at build time: go build -ldflags "-X main.version=1.2.3".
+var version = "dev"
+
 func main() {
 	rcloneBin := flag.String("rclone", "rclone", "chemin du binaire rclone")
 	config := flag.String("config", "", "fichier de config rclone (défaut : celui de rclone)")
+	showVersion := flag.Bool("version", false, "affiche la version et quitte")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage : %s [options] [gauche] [droite]\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  ex : %s /home/moi scw:bucket/photos\n\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("rclicli", version)
+		return
+	}
 
 	cwd, _ := os.Getwd()
 	home, _ := os.UserHomeDir()

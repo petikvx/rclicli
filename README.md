@@ -23,6 +23,16 @@ go install github.com/petikvx/rclicli@latest
 git clone https://github.com/petikvx/rclicli && cd rclicli && go build
 ```
 
+### Paquet Debian / Ubuntu (amd64)
+
+```bash
+make deb                              # → dist/rclicli_0.1.0_amd64.deb
+make deb VERSION=0.2.0                # autre numéro de version
+sudo apt install ./dist/rclicli_*.deb # installe aussi rclone s'il manque
+```
+
+Le binaire est statique : le paquet s'installe sur n'importe quelle distribution Debian/Ubuntu amd64. Attention, le `rclone` des dépôts de Debian stable est ancien (1.60) : plusieurs options de bisync (`--conflict-resolve`, `--resilient`…) demandent une version plus récente, à installer depuis [rclone.org](https://rclone.org/install/).
+
 ## Utilisation
 
 ```bash

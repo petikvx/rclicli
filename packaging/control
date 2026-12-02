@@ -1,0 +1,16 @@
+Package: rclicli
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: PetiKVX <petikvx@gmail.com>
+Installed-Size: @SIZE@
+Depends: rclone
+Section: utils
+Priority: optional
+Homepage: https://github.com/petikvx/rclicli
+Description: gestionnaire de fichiers à deux panneaux au-dessus de rclone
+ Interface en mode texte (style Midnight Commander) où chaque panneau
+ affiche un remote rclone (S3, Drive, Mega, SFTP...) ou le disque local.
+ Copie, déplacement, renommage, suppression, sync et bisync avec suivi
+ des jobs en direct.
+ .
+ Nécessite une version récente de rclone (bisync, API rc).
