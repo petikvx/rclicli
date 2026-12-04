@@ -81,6 +81,7 @@ func (m *Model) onRenamed(msg renamedMsg) tea.Cmd {
 		m.setStatus(msg.err.Error(), true)
 		return m.refreshBoth()
 	}
+	m.stashedFileName = ""
 	m.setStatus(msg.msg, false)
 	cmds := []tea.Cmd{m.load(msg.panel, msg.newName)}
 	if o := 1 - msg.panel; m.panels[o].loc == m.panels[msg.panel].loc {

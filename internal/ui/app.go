@@ -41,6 +41,9 @@ type Model struct {
 	status    string
 	statusErr bool
 
+	// stashedFileName is set by k for u when the OS clipboard is unavailable (typical over SSH).
+	stashedFileName string
+
 	// remote picker
 	remotes      []rc.RemoteInfo
 	pickCursor   int
@@ -396,8 +399,12 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				p.selected[e.Name] = true
 			}
 		}
-	case "ctrl+r", "u":
+	case "ctrl+r":
 		return m, m.load(m.active, func() string { e, _ := p.current(); return e.Name }())
+	case "k":
+		return m, m.killName()
+	case "u":
+		return m, m.renameFromClipboard()
 	case "f2", "r":
 		m.mode = modePickRemote
 		m.pickTarget = m.active
@@ -678,7 +685,7 @@ func (m *Model) keyBar() string {
 		keys = [][2]string{{"↑↓", "Choisir"}, {"Espace", "Changer"}, {"Entrée", "Éditer/Lancer"}, {"s/Esc", "Fermer"}}
 	default:
 		keys = [][2]string{{"?", "Aide"}, {"r", "Remote"}, {"l", "Logs"}, {"s", "Sync"}, {"c", "Copier"}, {"m", "Déplacer"}, {"e", "Renommer"},
-			{"n", "Mkdir"}, {"d", "Suppr"}, {"j", "Jobs"}, {"q", "Quitter"}}
+			{"k", "Couper nom"}, {"u", "Coller nom"}, {"n", "Mkdir"}, {"d", "Suppr"}, {"j", "Jobs"}, {"q", "Quitter"}}
 	}
 	var parts []string
 	for _, k := range keys {
@@ -842,12 +849,14 @@ Actions
   r   choisir le remote (ou local) du panneau
   c   copier vers l'autre panneau
   m   déplacer vers l'autre panneau
-  e   renommer
+  e   renommer (dialogue)
+  k   couper le nom : supprimer le fichier (nom gardé pour u, presse-papiers si possible)
+  u   coller le nom : renommer avec le presse-papiers ou le nom du dernier k
   n   nouveau dossier
   d   supprimer (ou Suppr)
   s   sync / copy / bisync avec options
   =   même emplacement dans l'autre panneau
-  u   rafraîchir
+  Ctrl+R   rafraîchir le listing
 
 Vues
   j   jobs (progression ; s = stopper, x = effacer les finis)

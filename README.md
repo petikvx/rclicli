@@ -53,12 +53,14 @@ rclicli --rclone /chemin/vers/rclone # autre binaire rclone
 | `r` | choisir le remote du panneau (avec son type) ou le disque local |
 | `c` | copier vers l'autre panneau |
 | `m` | déplacer vers l'autre panneau |
-| `e` | renommer le fichier ou dossier sous le curseur |
+| `e` | renommer le fichier ou dossier sous le curseur (dialogue) |
+| `k` | copier le nom du fichier au presse-papiers et le supprimer |
+| `u` | renommer le fichier sous le curseur avec le nom du presse-papiers |
 | `n` | nouveau dossier |
 | `d` / `Suppr` | supprimer (dossiers : avec tout leur contenu) |
 | `s` | dialogue copy / sync / bisync avec options |
 | `=` | même emplacement dans l'autre panneau |
-| `u` | rafraîchir |
+| `Ctrl+R` | rafraîchir le listing |
 | `j` | jobs : progression, vitesse, ETA ; `s` stoppe, `x` efface les terminés |
 | `l` | logs de rclone (résultat détaillé des dry-run, erreurs) |
 | `?` | aide |
