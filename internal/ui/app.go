@@ -401,6 +401,24 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "ctrl+r":
 		return m, m.load(m.active, func() string { e, _ := p.current(); return e.Name }())
+	case "/", "ctrl+s":
+		active := m.active
+		m.askInput("Filtre (vide = tout, glob ex. *.jpg) :", p.filter, func(v string) tea.Cmd {
+			m.panels[active].setFilter(v)
+			if strings.TrimSpace(v) == "" {
+				m.setStatus("filtre effacé", false)
+			} else {
+				n := len(m.panels[active].entries)
+				if !m.panels[active].atRoot() {
+					n-- // ".."
+				}
+				m.setStatus(fmt.Sprintf("filtre « %s » : %d entrée(s)", strings.TrimSpace(v), n), false)
+			}
+			return nil
+		})
+	case "t":
+		p.cycleSort()
+		m.setStatus("tri : "+strings.TrimSpace(p.sortTitlePart()), false)
 	case "k":
 		return m, m.killName()
 	case "u":
@@ -684,8 +702,8 @@ func (m *Model) keyBar() string {
 	case modeSync:
 		keys = [][2]string{{"↑↓", "Choisir"}, {"Espace", "Changer"}, {"Entrée", "Éditer/Lancer"}, {"s/Esc", "Fermer"}}
 	default:
-		keys = [][2]string{{"?", "Aide"}, {"r", "Remote"}, {"l", "Logs"}, {"s", "Sync"}, {"c", "Copier"}, {"m", "Déplacer"}, {"e", "Renommer"},
-			{"k", "Couper nom"}, {"u", "Coller nom"}, {"n", "Mkdir"}, {"d", "Suppr"}, {"j", "Jobs"}, {"q", "Quitter"}}
+		keys = [][2]string{{"?", "Aide"}, {"/", "Filtre"}, {"t", "Tri"}, {"r", "Remote"}, {"l", "Logs"}, {"s", "Sync"}, {"c", "Copier"}, {"m", "Déplacer"},
+			{"e", "Renommer"}, {"d", "Suppr"}, {"j", "Jobs"}, {"q", "Quitter"}}
 	}
 	var parts []string
 	for _, k := range keys {
@@ -857,6 +875,8 @@ Actions
   s   sync / copy / bisync avec options
   =   même emplacement dans l'autre panneau
   Ctrl+R   rafraîchir le listing
+  / ou Ctrl+S   filtrer le panneau actif (glob, ex. *.jpg)
+  t   cycle de tri (nom / taille / date, ↑↓)
 
 Vues
   j   jobs (progression ; s = stopper, x = effacer les finis)

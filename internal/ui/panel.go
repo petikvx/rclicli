@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -15,6 +14,10 @@ import (
 type panel struct {
 	loc      rc.Location
 	entries  []rc.Entry // includes a synthetic ".." entry when not at root
+	rawEntries []rc.Entry
+	filter   string
+	sortBy   panelSortBy
+	sortAsc  bool
 	cursor   int
 	offset   int
 	selected map[string]bool
@@ -24,26 +27,26 @@ type panel struct {
 }
 
 func newPanel(loc rc.Location) *panel {
-	return &panel{loc: loc, selected: map[string]bool{}}
+	return &panel{loc: loc, selected: map[string]bool{}, sortBy: sortByName, sortAsc: true}
 }
 
 func (p *panel) atRoot() bool { return p.loc.Path == "" }
 
 func (p *panel) setEntries(list []rc.Entry, keepName string) {
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].IsDir != list[j].IsDir {
-			return list[i].IsDir
-		}
-		return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name)
-	})
+	p.rawEntries = append(p.rawEntries[:0], list...)
+	p.applyEntries(keepName)
+}
+
+func (p *panel) applyEntries(keepName string) {
+	list := p.filteredRaw()
+	p.sortList(list)
 	p.entries = p.entries[:0]
 	if !p.atRoot() {
 		p.entries = append(p.entries, rc.Entry{Name: "..", IsDir: true})
 	}
 	p.entries = append(p.entries, list...)
-	// drop selections that no longer exist
 	names := map[string]bool{}
-	for _, e := range list {
+	for _, e := range p.rawEntries {
 		names[e.Name] = true
 	}
 	for n := range p.selected {
@@ -171,6 +174,7 @@ var (
 	cursorInactive = lipgloss.NewStyle().Background(lipgloss.Color("#3a3a3a"))
 	dimStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#808080"))
 	errStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
+	matchStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#87ff87")).Bold(true)
 )
 
 // view renders the panel in a box of total size w x h.
@@ -214,7 +218,11 @@ func (p *panel) view(w, h int, active bool) string {
 		if p.selected[e.Name] {
 			mark = "*"
 		}
-		line := mark + fit(name, nameW-1) + " " + fmt.Sprintf("%*s", sizeW, size)
+		nameCell := fit(name, nameW-1)
+		if p.filter != "" && e.Name != ".." && entryMatchesFilter(p.filter, e.Name) {
+			nameCell = highlightMatch(nameCell, p.filter)
+		}
+		line := mark + nameCell + " " + fmt.Sprintf("%*s", sizeW, size)
 		if showDate {
 			line += " " + fit(date, dateW)
 		}
@@ -250,6 +258,8 @@ func (p *panel) view(w, h int, active bool) string {
 	if p.loading {
 		title += "⟳ "
 	}
+	title += p.filterTitlePart()
+	title += p.sortTitlePart()
 	if n := len(p.selected); n > 0 {
 		title += fmt.Sprintf("[%d sél.] ", n)
 	}
