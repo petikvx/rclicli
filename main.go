@@ -50,7 +50,7 @@ func main() {
 
 	m := ui.New(d.Client, rc.ParseLocation(left, cwd), rc.ParseLocation(right, cwd))
 	m.SetLogs(d.Logs)
-	if _, err := tea.NewProgram(m, tea.WithAltScreen()).Run(); err != nil {
+	if _, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
 		d.Stop()
 		fmt.Fprintln(os.Stderr, "erreur :", err)
 		os.Exit(1)

@@ -43,6 +43,39 @@ func (m *Model) keyLogs(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) maxLogScroll(innerH int) int {
+	if m.logs == nil {
+		return 0
+	}
+	lines, _ := m.logs.Lines()
+	maxScroll := len(lines) - innerH
+	if maxScroll < 0 {
+		return 0
+	}
+	return maxScroll
+}
+
+func (m *Model) mouseLogs(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Y == m.height-1 && msg.Button == tea.MouseButtonLeft {
+		return m.mouseKeyBar(msg.X)
+	}
+	bodyH, _ := m.bodyHeights()
+	maxScroll := m.maxLogScroll(bodyH - 2)
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		m.logScroll += 3
+		if m.logScroll > maxScroll {
+			m.logScroll = maxScroll
+		}
+	case tea.MouseButtonWheelDown:
+		m.logScroll -= 3
+		if m.logScroll < 0 {
+			m.logScroll = 0
+		}
+	}
+	return m, nil
+}
+
 var (
 	logNotice = lipgloss.NewStyle().Foreground(lipgloss.Color("#87d787"))
 	logError  = errStyle

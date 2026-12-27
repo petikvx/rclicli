@@ -51,6 +51,8 @@ func TestClient(t *testing.T) {
 			_, _ = w.Write([]byte(`{"list":[{"Name":"a","Size":3,"IsDir":false},{"Name":"d","Size":-1,"IsDir":true}]}`))
 		case "/sync/copy":
 			_, _ = w.Write([]byte(`{"jobid":7}`))
+		case "/operations/rmdirs":
+			_, _ = w.Write([]byte(`{}`))
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"boom"}`))
@@ -74,6 +76,13 @@ func TestClient(t *testing.T) {
 	}
 	if lastBody["srcFs"] != "/a" || lastBody["dstFs"] != "scw:b" || lastBody["_async"] != true {
 		t.Errorf("CopyDir body = %v", lastBody)
+	}
+
+	if err := c.Rmdirs(ctx, Location{Fs: "scw:", Path: "b/old"}); err != nil {
+		t.Fatalf("Rmdirs err = %v", err)
+	}
+	if lastBody["fs"] != "scw:" || lastBody["remote"] != "b/old" || lastBody["leaveRoot"] != false {
+		t.Errorf("Rmdirs body = %v", lastBody)
 	}
 
 	err = c.Mkdir(ctx, Location{Fs: "/", Path: "x"})

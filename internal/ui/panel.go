@@ -18,9 +18,10 @@ type panel struct {
 	filter   string
 	sortBy   panelSortBy
 	sortAsc  bool
-	cursor   int
-	offset   int
-	selected map[string]bool
+	cursor    int
+	offset    int
+	selAnchor int
+	selected  map[string]bool
 	loading  bool
 	err      string
 	reqID    int // id of the last list request, to drop stale answers
@@ -54,13 +55,19 @@ func (p *panel) applyEntries(keepName string) {
 			delete(p.selected, n)
 		}
 	}
+	prevCursor := p.cursor
 	p.cursor = 0
 	if keepName != "" {
+		found := false
 		for i, e := range p.entries {
 			if e.Name == keepName {
 				p.cursor = i
+				found = true
 				break
 			}
+		}
+		if !found && prevCursor > 0 {
+			p.cursor = prevCursor
 		}
 	}
 	p.clamp(0)
@@ -177,6 +184,75 @@ var (
 	matchStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#87ff87")).Bold(true)
 )
 
+func (p *panel) sortBadge() string {
+	field := "nom"
+	switch p.sortBy {
+	case sortBySize:
+		field = "taille"
+	case sortByDate:
+		field = "date"
+	}
+	arrow := "↑"
+	if !p.sortAsc {
+		arrow = "↓"
+	}
+	return field + " " + arrow
+}
+
+// headerLayout returns the rendered title, optional right-side sort badge,
+// dash count between them, and their x-ranges relative to the panel's left edge.
+func (p *panel) headerLayout(innerW int) (title, sortText string, rest int, titleX1, titleX2, sortX1, sortX2 int) {
+	total := innerW - 1 // between "╭─" and "╮"
+	if total < 1 {
+		return "", "", 0, 0, 0, 0, 0
+	}
+	sortText = " " + p.sortBadge() + " "
+	sortW := runewidth.StringWidth(sortText)
+	if total < sortW+8 {
+		sortText = ""
+		sortW = 0
+	}
+	titleMax := total - sortW
+	if sortW > 0 {
+		titleMax-- // keep at least one "─" between title and sort badge
+	}
+	title = " " + p.loc.String() + " "
+	if p.loading {
+		title += "⟳ "
+	}
+	title += p.filterTitlePart()
+	if n := len(p.selected); n > 0 {
+		title += fmt.Sprintf("[%d sél.] ", n)
+	}
+	if max := titleMax - 1; max > 0 && runewidth.StringWidth(title) > max {
+		if max > 2 {
+			r := []rune(title)
+			for len(r) > 0 && runewidth.StringWidth(string(r)) > max-1 {
+				r = r[1:]
+			}
+			title = "…" + string(r)
+		} else {
+			title = runewidth.Truncate(title, max, "…")
+		}
+	}
+	title = strings.TrimRight(title, " ") + " "
+	if titleMax > 0 && runewidth.StringWidth(title) > titleMax {
+		title = runewidth.Truncate(title, titleMax, "")
+	}
+	titleW := runewidth.StringWidth(title)
+	rest = total - titleW - sortW
+	if rest < 0 {
+		rest = 0
+	}
+	titleX1 = 2 // after "╭─"
+	titleX2 = titleX1 + titleW
+	if sortW > 0 {
+		sortX1 = titleX2 + rest
+		sortX2 = sortX1 + sortW
+	}
+	return title, sortText, rest, titleX1, titleX2, sortX1, sortX2
+}
+
 // view renders the panel in a box of total size w x h.
 func (p *panel) view(w, h int, active bool) string {
 	innerW, innerH := w-2, h-2
@@ -254,32 +330,14 @@ func (p *panel) view(w, h int, active bool) string {
 		Render(strings.Join(lines, "\n"))
 
 	// put the location as title in the top border
-	title := " " + p.loc.String() + " "
-	if p.loading {
-		title += "⟳ "
-	}
-	title += p.filterTitlePart()
-	title += p.sortTitlePart()
-	if n := len(p.selected); n > 0 {
-		title += fmt.Sprintf("[%d sél.] ", n)
-	}
-	if max := innerW - 2; runewidth.StringWidth(title) > max && max > 2 {
-		// keep the end of the path, which is the most useful part
-		r := []rune(title)
-		for runewidth.StringWidth(string(r)) > max-1 {
-			r = r[1:]
-		}
-		title = "…" + string(r)
-	}
-	title = fit(title, innerW-2)
-	title = strings.TrimRight(title, " ") + " "
+	title, sortText, rest, _, _, _, _ := p.headerLayout(innerW)
 	tStyle := lipgloss.NewStyle().Foreground(color).Bold(active)
 	boxLines := strings.Split(box, "\n")
 	bs := lipgloss.NewStyle().Foreground(color)
-	rest := innerW - 1 - runewidth.StringWidth(title)
-	if rest < 0 {
-		rest = 0
+	top := bs.Render("╭─") + tStyle.Render(title) + bs.Render(strings.Repeat("─", rest))
+	if sortText != "" {
+		top += tStyle.Render(sortText)
 	}
-	boxLines[0] = bs.Render("╭─") + tStyle.Render(title) + bs.Render(strings.Repeat("─", rest)+"╮")
+	boxLines[0] = top + bs.Render("╮")
 	return strings.Join(boxLines, "\n")
 }

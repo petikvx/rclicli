@@ -234,6 +234,13 @@ func (c *Client) Purge(ctx context.Context, loc Location) (int64, error) {
 	return c.async(ctx, "operations/purge", map[string]any{"fs": loc.Fs, "remote": loc.Path})
 }
 
+// Rmdirs removes empty directories under loc, including loc itself.
+func (c *Client) Rmdirs(ctx context.Context, loc Location) error {
+	return c.Call(ctx, "operations/rmdirs", map[string]any{
+		"fs": loc.Fs, "remote": loc.Path, "leaveRoot": false,
+	}, nil)
+}
+
 // CopyFile copies one file asynchronously.
 func (c *Client) CopyFile(ctx context.Context, src, dst Location) (int64, error) {
 	return c.async(ctx, "operations/copyfile", map[string]any{

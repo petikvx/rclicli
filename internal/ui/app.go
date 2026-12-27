@@ -26,6 +26,7 @@ const (
 	modeHelp
 	modeSync
 	modeLogs
+	modeMenu
 )
 
 // Model is the root Bubble Tea model.
@@ -63,10 +64,17 @@ type Model struct {
 	jobCursor  int
 	jobPolling bool
 
-	// sync dialog and logs
+	// sync dialog, logs, and context menu
 	syncForm  *syncForm
 	logs      *rc.LogRing
 	logScroll int
+	menu      *contextMenu
+
+	// last left click for double-click detection in panels
+	lastClickAt    time.Time
+	lastClickPanel int
+	lastClickEntry int
+	lastClickLoc   rc.Location
 }
 
 // New builds the model with the two initial locations.
@@ -99,13 +107,18 @@ type remotesMsg struct {
 }
 
 type jobsStartedMsg struct {
-	started map[int64]string
-	errs    []string
+	started     map[int64]string
+	cleanupDirs map[int64]rc.Location
+	focusDirs   map[int64]jobFocus
+	errs        []string
 }
 
 type doneMsg struct {
-	msg string
-	err error
+	msg   string
+	err   error
+	panel int
+	loc   rc.Location
+	focus string
 }
 
 func ctx() (context.Context, context.CancelFunc) {
@@ -193,7 +206,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case jobsStartedMsg:
 		for id, d := range msg.started {
-			m.jobs[id] = &job{id: id, desc: d, started: time.Now()}
+			j := &job{id: id, desc: d, started: time.Now()}
+			if dir, ok := msg.cleanupDirs[id]; ok && dir.Path != "" {
+				dc := dir
+				j.cleanupDir = &dc
+			}
+			if fd, ok := msg.focusDirs[id]; ok && fd.name != "" {
+				fc := fd
+				j.focusDir = &fc
+			}
+			m.jobs[id] = j
 		}
 		if len(msg.errs) > 0 {
 			m.setStatus(strings.Join(msg.errs, " ; "), true)
@@ -218,6 +240,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case jobsPolledMsg:
 		finished := false
+		var focus *jobFocus
+		cmds := []tea.Cmd{jobsTick()}
 		for _, u := range msg.updates {
 			j := m.jobs[u.id]
 			if j == nil {
@@ -241,6 +265,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					m.setStatus(msg, true)
 				} else {
+					var f *jobFocus
+					if j.focusDir != nil {
+						fc := *j.focusDir
+						j.focusDir = nil
+						f = &fc
+						focus = &fc
+					}
+					if j.cleanupDir != nil {
+						dir, c := *j.cleanupDir, m.client
+						j.cleanupDir = nil
+						cmds = append(cmds, func() tea.Msg {
+							cx, cancel := ctx()
+							defer cancel()
+							dm := doneMsg{msg: "dossier source supprimé : " + dir.String()}
+							if f != nil {
+								dm.panel, dm.loc, dm.focus = f.panel, f.loc, f.name
+							}
+							if err := c.Rmdirs(cx, dir); err != nil {
+								dm.err = fmt.Errorf("dossier source %s non supprimé : %w", dir.String(), err)
+							}
+							return dm
+						})
+					}
 					msg := fmt.Sprintf("job #%d terminé : %s", u.id, j.desc)
 					if strings.Contains(j.desc, "[dry-run]") {
 						msg = fmt.Sprintf("simulation #%d terminée – l pour voir ce qui serait fait", u.id)
@@ -249,9 +296,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		cmds := []tea.Cmd{jobsTick()}
 		if finished {
-			cmds = append(cmds, m.refreshBoth())
+			cmds = append(cmds, m.refreshWithFocus(focus))
 		}
 		return m, tea.Batch(cmds...)
 
@@ -264,10 +310,179 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.setStatus(msg.msg, false)
 		}
-		return m, m.refreshBoth()
+		var focus *jobFocus
+		if msg.focus != "" {
+			focus = &jobFocus{panel: msg.panel, loc: msg.loc, name: msg.focus}
+		}
+		return m, m.refreshWithFocus(focus)
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
+
+	case tea.MouseMsg:
+		return m.handleMouse(msg)
+	}
+	return m, nil
+}
+
+func (m *Model) panelAt(x, y, bodyH int) int {
+	if m.width < 3 || y < 0 || y >= bodyH || x < 0 || x >= m.width {
+		return -1
+	}
+	lw := (m.width - 1) / 2
+	if x < lw {
+		return 0
+	}
+	if x > lw {
+		return 1
+	}
+	return -1
+}
+
+func (m *Model) panelEntryAt(i, x, y, bodyH int) int {
+	if bodyH < 3 || y < 1 || y >= bodyH-1 {
+		return -1
+	}
+	lw := (m.width - 1) / 2
+	if i == 0 && (x <= 0 || x >= lw-1) {
+		return -1
+	}
+	if i == 1 && (x <= lw+1 || x >= m.width-1) {
+		return -1
+	}
+	p := m.panels[i]
+	startY := 1
+	if p.err != "" {
+		startY = 2
+	}
+	if y < startY {
+		return -1
+	}
+	idx := p.offset + (y - startY)
+	if idx < 0 || idx >= len(p.entries) {
+		return -1
+	}
+	return idx
+}
+
+const doubleClickWindow = 400 * time.Millisecond
+
+func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Action != tea.MouseActionPress {
+		return m, nil
+	}
+	switch m.mode {
+	case modePickRemote:
+		return m.mousePicker(msg)
+	case modeMenu:
+		return m.mouseMenu(msg)
+	case modeConfirm:
+		return m.mouseConfirm(msg)
+	case modeInput:
+		return m.mouseInput(msg)
+	case modeHelp:
+		return m.mouseHelp(msg)
+	case modeJobs:
+		return m.mouseJobs(msg)
+	case modeLogs:
+		return m.mouseLogs(msg)
+	case modeSync:
+		return m.mouseSync(msg)
+	case modeNormal:
+	default:
+		return m, nil
+	}
+	if msg.Y == m.height-1 && msg.Button == tea.MouseButtonLeft {
+		return m.mouseKeyBar(msg.X)
+	}
+	if m.width < 3 {
+		return m, nil
+	}
+	bodyH, paneH := m.bodyHeights()
+	if pi := m.panelAt(msg.X, msg.Y, bodyH); pi >= 0 {
+		p := m.panels[pi]
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			p.move(-1, bodyH-2)
+			return m, nil
+		case tea.MouseButtonWheelDown:
+			p.move(1, bodyH-2)
+			return m, nil
+		case tea.MouseButtonLeft:
+			m.active = pi
+			if msg.Y == 0 {
+				m.lastClickAt = time.Time{}
+				return m, m.clickPanelHeader(pi, msg.X)
+			}
+			entryIdx := m.panelEntryAt(pi, msg.X, msg.Y, bodyH)
+			if entryIdx < 0 {
+				m.lastClickAt = time.Time{}
+				return m, nil
+			}
+			if msg.Ctrl {
+				m.lastClickAt = time.Time{}
+				p.cursor = entryIdx
+				p.selAnchor = entryIdx
+				p.clamp(bodyH - 2)
+				p.toggleSelect()
+				return m, nil
+			}
+			if msg.Shift {
+				m.lastClickAt = time.Time{}
+				lo, hi := p.selAnchor, entryIdx
+				if lo > hi {
+					lo, hi = hi, lo
+				}
+				if lo < 0 {
+					lo = 0
+				}
+				if hi >= len(p.entries) {
+					hi = len(p.entries) - 1
+				}
+				for i := lo; i <= hi; i++ {
+					if p.entries[i].Name != ".." {
+						p.selected[p.entries[i].Name] = true
+					}
+				}
+				p.cursor = entryIdx
+				p.clamp(bodyH - 2)
+				return m, nil
+			}
+			now := time.Now()
+			isDouble := p.entries[entryIdx].IsDir &&
+				m.lastClickPanel == pi &&
+				m.lastClickEntry == entryIdx &&
+				m.lastClickLoc == p.loc &&
+				!m.lastClickAt.IsZero() &&
+				now.Sub(m.lastClickAt) <= doubleClickWindow
+			p.cursor = entryIdx
+			p.selAnchor = entryIdx
+			p.clamp(bodyH - 2)
+			if isDouble {
+				m.lastClickAt = time.Time{}
+				return m, m.enterCurrent()
+			}
+			m.lastClickAt = now
+			m.lastClickPanel = pi
+			m.lastClickEntry = entryIdx
+			m.lastClickLoc = p.loc
+			return m, nil
+		case tea.MouseButtonRight:
+			m.lastClickAt = time.Time{}
+			m.active = pi
+			entryIdx := m.panelEntryAt(pi, msg.X, msg.Y, bodyH)
+			if entryIdx >= 0 {
+				p.cursor = entryIdx
+				p.clamp(bodyH - 2)
+			}
+			m.openContextMenu(pi, entryIdx, msg.X, msg.Y)
+			return m, nil
+		}
+		return m, nil
+	}
+	if msg.Button == tea.MouseButtonLeft && paneH > 0 && msg.Y >= bodyH && msg.Y < bodyH+paneH && msg.X >= 0 && msg.X < m.width {
+		m.mode = modeJobs
+		m.jobCursor = 0
 	}
 	return m, nil
 }
@@ -280,14 +495,21 @@ func (m *Model) startPolling() tea.Cmd {
 	return pollJobs(m.client, m.runningJobs())
 }
 
-func (m *Model) refreshBoth() tea.Cmd {
+func (m *Model) refreshWithFocus(f *jobFocus) tea.Cmd {
 	keep := func(i int) string {
+		if f != nil && f.panel == i && f.name != "" && m.panels[i].loc == f.loc {
+			return f.name
+		}
 		if e, ok := m.panels[i].current(); ok {
 			return e.Name
 		}
 		return ""
 	}
 	return tea.Batch(m.load(0, keep(0)), m.load(1, keep(1)))
+}
+
+func (m *Model) refreshBoth() tea.Cmd {
+	return m.refreshWithFocus(nil)
 }
 
 func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -304,8 +526,7 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.quitArmed {
 			switch k.String() {
 			case "y", "o", "enter", "q", "f10":
-				m.quitArmed = false
-				return m, tea.Quit
+				return m, m.acceptConfirm()
 			case "n", "esc":
 				m.declineConfirm()
 			}
@@ -313,10 +534,7 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		switch k.String() {
 		case "y", "o", "enter":
-			m.mode = modeNormal
-			if m.onConfirm != nil {
-				return m, m.onConfirm()
-			}
+			return m, m.acceptConfirm()
 		case "n", "esc", "q":
 			m.declineConfirm()
 		}
@@ -324,12 +542,7 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case modeInput:
 		switch k.String() {
 		case "enter":
-			m.mode = modeNormal
-			v := strings.TrimSpace(m.input.Value())
-			if v != "" && m.onInput != nil {
-				return m, m.onInput(v)
-			}
-			return m, nil
+			return m, m.acceptInput()
 		case "esc":
 			m.mode = modeNormal
 			return m, nil
@@ -343,6 +556,8 @@ func (m *Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keySync(k)
 	case modeLogs:
 		return m.keyLogs(k)
+	case modeMenu:
+		return m.keyMenu(k)
 	case modeHelp:
 		m.mode = modeNormal
 		return m, nil
@@ -373,16 +588,7 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		p.cursor = len(p.entries) - 1
 		p.clamp(h)
 	case "enter", "right":
-		e, ok := p.current()
-		if !ok || !e.IsDir {
-			return m, nil
-		}
-		if e.Name == ".." {
-			return m, m.goParent(m.active)
-		}
-		p.loc = p.loc.Join(e.Name)
-		p.selected = map[string]bool{}
-		return m, m.load(m.active, "")
+		return m, m.enterCurrent()
 	case "backspace", "left":
 		return m, m.goParent(m.active)
 	case " ", "insert":
@@ -402,45 +608,21 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+r":
 		return m, m.load(m.active, func() string { e, _ := p.current(); return e.Name }())
 	case "/", "ctrl+s":
-		active := m.active
-		m.askInput("Filtre (vide = tout, glob ex. *.jpg) :", p.filter, func(v string) tea.Cmd {
-			m.panels[active].setFilter(v)
-			if strings.TrimSpace(v) == "" {
-				m.setStatus("filtre effacé", false)
-			} else {
-				n := len(m.panels[active].entries)
-				if !m.panels[active].atRoot() {
-					n-- // ".."
-				}
-				m.setStatus(fmt.Sprintf("filtre « %s » : %d entrée(s)", strings.TrimSpace(v), n), false)
-			}
-			return nil
-		})
+		m.askFilter()
 	case "t":
-		p.cycleSort()
-		m.setStatus("tri : "+strings.TrimSpace(p.sortTitlePart()), false)
+		m.cycleActiveSort()
 	case "k":
 		return m, m.killName()
 	case "u":
 		return m, m.renameFromClipboard()
 	case "f2", "r":
-		m.mode = modePickRemote
-		m.pickTarget = m.active
-		m.pickCursor = 0
-		return m, m.loadRemotes()
+		return m, m.openRemotePicker()
 	case "f5", "c":
 		return m, m.askTransfer(false)
 	case "f6", "m":
 		return m, m.askTransfer(true)
 	case "f7", "n":
-		m.askInput("Nouveau dossier dans "+p.loc.String()+" :", "", func(name string) tea.Cmd {
-			loc, c := p.loc.Join(name), m.client
-			return func() tea.Msg {
-				cx, cancel := ctx()
-				defer cancel()
-				return doneMsg{msg: "dossier créé : " + loc.String(), err: c.Mkdir(cx, loc)}
-			}
-		})
+		m.askMkdir()
 	case "e", "shift+f6":
 		return m, m.askRename()
 	case "f8", "delete", "d":
@@ -464,6 +646,90 @@ func (m *Model) keyNormal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.load(1-m.active, "")
 	}
 	return m, nil
+}
+
+func (m *Model) askFilter() {
+	active := m.active
+	m.askInput("Filtre (vide = tout, glob ex. *.jpg) :", m.panels[active].filter, func(v string) tea.Cmd {
+		m.panels[active].setFilter(v)
+		if strings.TrimSpace(v) == "" {
+			m.setStatus("filtre effacé", false)
+		} else {
+			n := len(m.panels[active].entries)
+			if !m.panels[active].atRoot() {
+				n-- // ".."
+			}
+			m.setStatus(fmt.Sprintf("filtre « %s » : %d entrée(s)", strings.TrimSpace(v), n), false)
+		}
+		return nil
+	})
+}
+
+func (m *Model) cycleActiveSort() {
+	p := m.panels[m.active]
+	p.cycleSort()
+	m.setStatus("tri : "+p.sortBadge(), false)
+}
+
+func (m *Model) clickPanelHeader(i, x int) tea.Cmd {
+	lw := (m.width - 1) / 2
+	pw, ox := lw, 0
+	if i == 1 {
+		pw, ox = m.width-1-lw, lw+1
+	}
+	innerW := pw - 2
+	if innerW < 1 {
+		return nil
+	}
+	_, _, _, titleX1, titleX2, sortX1, sortX2 := m.panels[i].headerLayout(innerW)
+	relX := x - ox
+	if sortX2 > sortX1 && relX >= sortX1 && relX < sortX2 {
+		m.cycleActiveSort()
+		return nil
+	}
+	if titleX2 > titleX1 && relX >= titleX1 && relX < titleX2 {
+		return m.openRemotePicker()
+	}
+	return nil
+}
+
+func (m *Model) enterCurrent() tea.Cmd {
+	p := m.panels[m.active]
+	e, ok := p.current()
+	if !ok || !e.IsDir {
+		return nil
+	}
+	if e.Name == ".." {
+		return m.goParent(m.active)
+	}
+	p.loc = p.loc.Join(e.Name)
+	p.selected = map[string]bool{}
+	return m.load(m.active, "")
+}
+
+func (m *Model) openRemotePicker() tea.Cmd {
+	m.mode = modePickRemote
+	m.pickTarget = m.active
+	m.pickCursor = 0
+	return m.loadRemotes()
+}
+
+func (m *Model) askMkdir() {
+	panelIdx := m.active
+	parentLoc := m.panels[panelIdx].loc
+	m.askInput("Nouveau dossier dans "+parentLoc.String()+" :", "", func(name string) tea.Cmd {
+		loc, c := parentLoc.Join(name), m.client
+		return func() tea.Msg {
+			cx, cancel := ctx()
+			defer cancel()
+			err := c.Mkdir(cx, loc)
+			dm := doneMsg{msg: "dossier créé : " + loc.String(), err: err}
+			if err == nil {
+				dm.panel, dm.loc, dm.focus = panelIdx, parentLoc, name
+			}
+			return dm
+		}
+	})
 }
 
 func (m *Model) goParent(i int) tea.Cmd {
@@ -494,18 +760,54 @@ func (m *Model) keyPicker(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.pickCursor++
 		}
 	case "enter":
-		p := m.panels[m.pickTarget]
-		if m.pickCursor == 0 {
-			p.loc = rc.Location{Fs: "/", Path: m.pickHomePath}
-		} else {
-			p.loc = rc.Location{Fs: m.remotes[m.pickCursor-1].Name + ":"}
-		}
-		p.selected = map[string]bool{}
-		p.entries = nil
-		m.mode = modeNormal
-		return m, m.load(m.pickTarget, "")
+		return m, m.selectPickedRemote()
 	}
 	return m, nil
+}
+
+func (m *Model) selectPickedRemote() tea.Cmd {
+	p := m.panels[m.pickTarget]
+	if m.pickCursor == 0 {
+		p.loc = rc.Location{Fs: "/", Path: m.pickHomePath}
+	} else {
+		p.loc = rc.Location{Fs: m.remotes[m.pickCursor-1].Name + ":"}
+	}
+	p.selected = map[string]bool{}
+	p.entries = nil
+	m.mode = modeNormal
+	return m.load(m.pickTarget, "")
+}
+
+func (m *Model) mousePicker(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	n := len(m.remotes) + 1
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		if m.pickCursor > 0 {
+			m.pickCursor--
+		}
+		return m, nil
+	case tea.MouseButtonWheelDown:
+		if m.pickCursor < n-1 {
+			m.pickCursor++
+		}
+		return m, nil
+	case tea.MouseButtonLeft:
+	default:
+		return m, nil
+	}
+	bodyH, _ := m.bodyHeights()
+	box, start, end := m.pickerBox()
+	x, y, fgW, fgH := overlayRect(box, m.width, bodyH)
+	if msg.X <= x || msg.X >= x+fgW-1 || msg.Y < y || msg.Y >= y+fgH || msg.Y >= bodyH {
+		return m, nil
+	}
+	// border (1) + top padding (1) + title (1) + blank line (1)
+	row := start + (msg.Y - (y + 4))
+	if row < start || row >= end {
+		return m, nil
+	}
+	m.pickCursor = row
+	return m, m.selectPickedRemote()
 }
 
 func (m *Model) keyJobs(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -549,6 +851,68 @@ func (m *Model) askConfirm(text string, f func() tea.Cmd) {
 	m.quitArmed = false
 }
 
+func (m *Model) acceptConfirm() tea.Cmd {
+	if m.quitArmed {
+		m.quitArmed = false
+		return tea.Quit
+	}
+	m.mode = modeNormal
+	if m.onConfirm != nil {
+		return m.onConfirm()
+	}
+	return nil
+}
+
+func (m *Model) confirmButtons() (yesKey, yesLabel, noKey, noLabel string) {
+	if m.quitArmed {
+		return "o/q/Ctrl+C", " quitter", "n/Esc", " rester"
+	}
+	return "o/Entrée", " oui", "n/Esc", " non"
+}
+
+func (m *Model) confirmBox() (box string, yesX1, yesX2, noX1, noX2, btnRowOffset int) {
+	w := m.width - 10
+	if w > 80 {
+		w = 80
+	}
+	yesKey, yesLabel, noKey, noLabel := m.confirmButtons()
+	yesText := keyStyle.Render(" "+yesKey+" ") + yesLabel
+	gap := "   "
+	noText := keyStyle.Render(" "+noKey+" ") + noLabel
+	keys := yesText + gap + noText
+
+	// dialogBox has border (1) + left padding (2)
+	yesX1 = 3
+	yesX2 = yesX1 + lipgloss.Width(yesText)
+	noX1 = yesX2 + lipgloss.Width(gap)
+	noX2 = noX1 + lipgloss.Width(noText)
+
+	box = dialogBox.Width(w).Render(m.dialogText + "\n\n" + keys)
+	// last two lines are bottom padding (1) and bottom border (1)
+	btnRowOffset = len(strings.Split(box, "\n")) - 3
+	return box, yesX1, yesX2, noX1, noX2, btnRowOffset
+}
+
+func (m *Model) mouseConfirm(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	bodyH, _ := m.bodyHeights()
+	box, yesX1, yesX2, noX1, noX2, btnRowOffset := m.confirmBox()
+	x, y, _, fgH := overlayRect(box, m.width, bodyH)
+	if btnRowOffset < 2 || y+btnRowOffset >= bodyH || fgH < 4 || msg.Y != y+btnRowOffset {
+		return m, nil
+	}
+	relX := msg.X - x
+	switch {
+	case relX >= yesX1 && relX < yesX2:
+		return m, m.acceptConfirm()
+	case relX >= noX1 && relX < noX2:
+		m.declineConfirm()
+	}
+	return m, nil
+}
+
 func (m *Model) declineConfirm() {
 	m.mode = m.confirmBack
 	m.quitArmed = false
@@ -577,6 +941,63 @@ func (m *Model) requestQuit() (tea.Model, tea.Cmd) {
 	m.askConfirm(text, func() tea.Cmd { return tea.Quit })
 	m.quitArmed = true
 	m.confirmBack = back
+	return m, nil
+}
+
+func (m *Model) acceptInput() tea.Cmd {
+	m.mode = modeNormal
+	v := strings.TrimSpace(m.input.Value())
+	if v != "" && m.onInput != nil {
+		return m.onInput(v)
+	}
+	return nil
+}
+
+func (m *Model) inputBox() (box string, okX1, okX2, cancelX1, cancelX2, btnRowOffset int) {
+	w := m.width - 10
+	if w > 80 {
+		w = 80
+	}
+	m.input.Width = w - 8
+	okText := keyStyle.Render(" Entrée ") + " valider"
+	gap := "   "
+	cancelText := keyStyle.Render(" Esc ") + " annuler"
+	btns := okText + gap + cancelText
+
+	okX1 = 3
+	okX2 = okX1 + lipgloss.Width(okText)
+	cancelX1 = okX2 + lipgloss.Width(gap)
+	cancelX2 = cancelX1 + lipgloss.Width(cancelText)
+
+	box = dialogBox.Width(w).Render(m.dialogText + "\n\n" + m.input.View() + "\n\n" + btns)
+	btnRowOffset = len(strings.Split(box, "\n")) - 3
+	return box, okX1, okX2, cancelX1, cancelX2, btnRowOffset
+}
+
+func (m *Model) mouseInput(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	bodyH, _ := m.bodyHeights()
+	box, okX1, okX2, cancelX1, cancelX2, btnRowOffset := m.inputBox()
+	x, y, _, fgH := overlayRect(box, m.width, bodyH)
+	if btnRowOffset < 2 || y+btnRowOffset >= bodyH || fgH < 4 || msg.Y != y+btnRowOffset {
+		return m, nil
+	}
+	relX := msg.X - x
+	switch {
+	case relX >= okX1 && relX < okX2:
+		return m, m.acceptInput()
+	case relX >= cancelX1 && relX < cancelX2:
+		m.mode = modeNormal
+	}
+	return m, nil
+}
+
+func (m *Model) mouseHelp(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Button == tea.MouseButtonLeft {
+		m.mode = modeNormal
+	}
 	return m, nil
 }
 
@@ -615,7 +1036,7 @@ func (m *Model) askTransfer(move bool) tea.Cmd {
 		return func() tea.Msg {
 			cx, cancel := ctx()
 			defer cancel()
-			res := jobsStartedMsg{started: map[int64]string{}}
+			res := jobsStartedMsg{started: map[int64]string{}, cleanupDirs: map[int64]rc.Location{}}
 			for _, e := range items {
 				s, d := srcLoc.Join(e.Name), dstLoc.Join(e.Name)
 				var id int64
@@ -639,6 +1060,9 @@ func (m *Model) askTransfer(move bool) tea.Cmd {
 					op = "move"
 				}
 				res.started[id] = fmt.Sprintf("%s %s → %s", op, s.String(), d.String())
+				if e.IsDir && move {
+					res.cleanupDirs[id] = s
+				}
 			}
 			return res
 		}
@@ -692,24 +1116,119 @@ var (
 	dialogBox   = lipgloss.NewStyle().Border(lipgloss.DoubleBorder()).BorderForeground(lipgloss.Color("#ffd75f")).Padding(1, 2)
 )
 
-func (m *Model) keyBar() string {
-	var keys [][2]string
+type keyBarItem struct {
+	key   string
+	label string
+	act   string
+}
+
+func (m *Model) keyBarItems() []keyBarItem {
 	switch m.mode {
 	case modeJobs:
-		keys = [][2]string{{"↑↓", "Choisir"}, {"s", "Stopper"}, {"x", "Effacer finis"}, {"j/Esc", "Retour"}}
+		return []keyBarItem{
+			{"↑↓", "Choisir", ""},
+			{"s", "Stopper", ""},
+			{"x", "Effacer finis", ""},
+			{"j/Esc", "Retour", "back"},
+		}
 	case modeLogs:
-		keys = [][2]string{{"↑↓", "Défiler"}, {"End", "Suivre"}, {"l/Esc", "Retour"}}
+		return []keyBarItem{
+			{"↑↓", "Défiler", ""},
+			{"End", "Suivre", "logEnd"},
+			{"l/Esc", "Retour", "back"},
+		}
 	case modeSync:
-		keys = [][2]string{{"↑↓", "Choisir"}, {"Espace", "Changer"}, {"Entrée", "Éditer/Lancer"}, {"s/Esc", "Fermer"}}
+		return []keyBarItem{
+			{"↑↓", "Choisir", ""},
+			{"Espace", "Changer", ""},
+			{"Entrée", "Éditer/Lancer", ""},
+			{"s/Esc", "Fermer", "back"},
+		}
+	case modeMenu:
+		return []keyBarItem{
+			{"↑↓", "Choisir", ""},
+			{"Entrée/Clic", "Exécuter", ""},
+			{"Esc", "Fermer", "back"},
+		}
 	default:
-		keys = [][2]string{{"?", "Aide"}, {"/", "Filtre"}, {"t", "Tri"}, {"r", "Remote"}, {"l", "Logs"}, {"s", "Sync"}, {"c", "Copier"}, {"m", "Déplacer"},
-			{"e", "Renommer"}, {"d", "Suppr"}, {"j", "Jobs"}, {"q", "Quitter"}}
+		return []keyBarItem{
+			{"?", "Aide", "help"},
+			{"/", "Filtre", "filter"},
+			{"t", "Tri", "sort"},
+			{"r", "Remote", "remote"},
+			{"l", "Logs", "logs"},
+			{"s", "Sync", "sync"},
+			{"c", "Copier", ""},
+			{"m", "Déplacer", ""},
+			{"e", "Renommer", ""},
+			{"d", "Suppr", ""},
+			{"j", "Jobs", "jobs"},
+			{"q", "Quitter", ""},
+		}
 	}
-	var parts []string
-	for _, k := range keys {
-		parts = append(parts, keyStyle.Render(" "+k[0]+" ")+keyLabel.Render(" "+k[1]))
+}
+
+func (m *Model) keyBar() string {
+	items := m.keyBarItems()
+	parts := make([]string, 0, len(items))
+	for _, k := range items {
+		parts = append(parts, keyStyle.Render(" "+k.key+" ")+keyLabel.Render(" "+k.label))
 	}
 	return strings.Join(parts, " ")
+}
+
+func (m *Model) mouseKeyBar(x int) (tea.Model, tea.Cmd) {
+	if x < 0 || x >= m.width {
+		return m, nil
+	}
+	cur := 0
+	for i, it := range m.keyBarItems() {
+		if i > 0 {
+			cur++ // single space separator
+		}
+		seg := keyStyle.Render(" "+it.key+" ") + keyLabel.Render(" "+it.label)
+		w := lipgloss.Width(seg)
+		if x >= cur && x < cur+w {
+			return m, m.runKeyBarAction(it.act)
+		}
+		cur += w
+	}
+	return m, nil
+}
+
+func (m *Model) runKeyBarAction(act string) tea.Cmd {
+	switch act {
+	case "back":
+		if m.mode == modeMenu {
+			m.closeMenu()
+			return nil
+		}
+		if m.mode == modeSync && m.syncForm != nil && m.syncForm.editing {
+			m.syncForm.editing = false
+			m.syncForm.input.Blur()
+		}
+		m.mode = modeNormal
+	case "logEnd":
+		m.logScroll = 0
+	case "help":
+		m.mode = modeHelp
+	case "filter":
+		m.askFilter()
+	case "sort":
+		m.cycleActiveSort()
+	case "remote":
+		return m.openRemotePicker()
+	case "logs":
+		m.mode = modeLogs
+		m.logScroll = 0
+		return logsTick()
+	case "sync":
+		m.openSync()
+	case "jobs":
+		m.mode = modeJobs
+		m.jobCursor = 0
+	}
+	return nil
 }
 
 func (m *Model) statusLine() string {
@@ -756,30 +1275,28 @@ func (m *Model) panelsBody(h int) string {
 func (m *Model) floating(maxH int) string {
 	switch m.mode {
 	case modeSync:
-		w := m.width - 4
-		if w > 100 {
-			w = 100
-		}
-		if w < 1 {
-			w = 1
-		}
-		return m.syncView(w, maxH)
-	case modeJobs, modeLogs, modeNormal:
+		return m.syncView(m.syncDialogWidth(), maxH)
+	case modeJobs, modeLogs, modeNormal, modeMenu:
 		return ""
 	default:
 		return m.dialog()
 	}
 }
 
+func (m *Model) bodyHeights() (bodyH, paneH int) {
+	paneH = m.jobsPaneHeight()
+	bodyH = m.panelHeight() - paneH
+	if bodyH < 1 {
+		bodyH = 1
+	}
+	return bodyH, paneH
+}
+
 func (m *Model) View() string {
 	if m.width == 0 {
 		return "démarrage…"
 	}
-	paneH := m.jobsPaneHeight()
-	h := m.panelHeight() - paneH
-	if h < 1 {
-		h = 1
-	}
+	h, paneH := m.bodyHeights()
 	var body string
 	switch {
 	case m.fullScreen() && (m.mode == modeLogs || (m.mode == modeConfirm && m.confirmBack == modeLogs)):
@@ -789,7 +1306,12 @@ func (m *Model) View() string {
 	default:
 		body = m.panelsBody(h)
 	}
-	if fg := m.floating(h); fg != "" {
+	if m.mode == modeMenu && m.menu != nil {
+		fg, x, y, _ := m.menuView(h)
+		if fg != "" {
+			body = overlayAt(body, fg, x, y, m.width, h)
+		}
+	} else if fg := m.floating(h); fg != "" {
 		body = overlayCenter(body, fg, m.width, h)
 	}
 	bar := lipgloss.NewStyle().MaxWidth(m.width).Render(m.keyBar())
@@ -806,58 +1328,69 @@ func (m *Model) dialog() string {
 	}
 	switch m.mode {
 	case modeConfirm:
-		keys := keyStyle.Render("o/Entrée") + " oui   " + keyStyle.Render("n/Esc") + " non"
-		if m.quitArmed {
-			keys = keyStyle.Render("o/q/Ctrl+C") + " quitter   " + keyStyle.Render("n/Esc") + " rester"
-		}
-		return dialogBox.Width(w).Render(m.dialogText + "\n\n" + keys)
+		box, _, _, _, _, _ := m.confirmBox()
+		return box
 	case modeInput:
-		m.input.Width = w - 8
-		return dialogBox.Width(w).Render(m.dialogText + "\n\n" + m.input.View() + "\n\n" + dimStyle.Render("Entrée valider · Esc annuler"))
+		box, _, _, _, _, _ := m.inputBox()
+		return box
 	case modePickRemote:
-		var lines []string
-		lines = append(lines, fmt.Sprintf("Remote pour le panneau %s :", map[int]string{0: "gauche", 1: "droit"}[m.pickTarget]), "")
-		type row struct{ name, typ string }
-		rows := []row{{"local", "disque  /" + m.pickHomePath}}
-		nameW := len("local")
-		for _, r := range m.remotes {
-			t := r.Type
-			if r.Provider != "" {
-				t += " (" + r.Provider + ")"
-			}
-			rows = append(rows, row{r.Name + ":", t})
-			if len(r.Name)+1 > nameW {
-				nameW = len(r.Name) + 1
-			}
-		}
-		maxLines := m.panelHeight() - 10
-		start := 0
-		if m.pickCursor >= maxLines && maxLines > 0 {
-			start = m.pickCursor - maxLines + 1
-		}
-		for i := start; i < len(rows) && i < start+maxLines; i++ {
-			name := fit(" "+rows[i].name, nameW+3)
-			typ := fit(rows[i].typ, 30)
-			if i == m.pickCursor {
-				lines = append(lines, cursorActive.Render(name+typ))
-			} else {
-				lines = append(lines, name+dimStyle.Render(typ))
-			}
-		}
-		if len(m.remotes) == 0 {
-			lines = append(lines, dimStyle.Render(" (chargement des remotes…)"))
-		}
-		return dialogBox.Render(strings.Join(lines, "\n"))
+		box, _, _ := m.pickerBox()
+		return box
 	case modeHelp:
 		return dialogBox.Width(w).Render(helpText)
 	}
 	return ""
 }
 
+func (m *Model) pickerBox() (box string, start, end int) {
+	var lines []string
+	lines = append(lines, fmt.Sprintf("Remote pour le panneau %s :", map[int]string{0: "gauche", 1: "droit"}[m.pickTarget]), "")
+	type row struct{ name, typ string }
+	rows := []row{{"local", "disque  /" + m.pickHomePath}}
+	nameW := len("local")
+	for _, r := range m.remotes {
+		t := r.Type
+		if r.Provider != "" {
+			t += " (" + r.Provider + ")"
+		}
+		rows = append(rows, row{r.Name + ":", t})
+		if len(r.Name)+1 > nameW {
+			nameW = len(r.Name) + 1
+		}
+	}
+	maxLines := m.panelHeight() - 10
+	if maxLines < 0 {
+		maxLines = 0
+	}
+	start = 0
+	if m.pickCursor >= maxLines && maxLines > 0 {
+		start = m.pickCursor - maxLines + 1
+	}
+	end = start + maxLines
+	if end > len(rows) {
+		end = len(rows)
+	}
+	for i := start; i < end; i++ {
+		name := fit(" "+rows[i].name, nameW+3)
+		typ := fit(rows[i].typ, 30)
+		if i == m.pickCursor {
+			lines = append(lines, cursorActive.Render(name+typ))
+		} else {
+			lines = append(lines, name+dimStyle.Render(typ))
+		}
+	}
+	if len(m.remotes) == 0 {
+		lines = append(lines, dimStyle.Render(" (chargement des remotes…)"))
+	}
+	return dialogBox.Render(strings.Join(lines, "\n")), start, end
+}
+
 const helpText = `rclicli – commander rclone en mode texte
 
 Navigation
-  Tab             changer de panneau
+  Tab / clic      changer de panneau (clic Jobs : détails, titre : Remote/Tri)
+  Clic G / 2×clic sélectionner / ouvrir un dossier (Ctrl/Shift+clic : multi-sél.)
+  Clic D / Molette menu contextuel / défiler (panneaux, Jobs, Logs, Sync, Remote)
   ↑↓ PgUp PgDn    se déplacer       Home/End  début/fin
   Entrée / →      ouvrir le dossier
   ← / Ret. arr.   dossier parent
@@ -886,4 +1419,4 @@ Vues
 
 Les touches F1–F10 façon Midnight Commander marchent aussi.
 
-(une touche pour fermer)`
+© PetiK 2026 · (une touche pour fermer)`

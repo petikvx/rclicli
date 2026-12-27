@@ -458,7 +458,103 @@ var (
 	runStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#ffffff")).Background(lipgloss.Color("#00875f")).Bold(true)
 )
 
+func (m *Model) syncDialogWidth() int {
+	w := m.width - 4
+	if w > 100 {
+		w = 100
+	}
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+func (m *Model) commitSyncEdit() {
+	f := m.syncForm
+	if !f.editing {
+		return
+	}
+	fs := f.fields()
+	*fs[f.cursor].s = strings.TrimSpace(f.input.Value())
+	f.editing = false
+	f.input.Blur()
+}
+
+func (m *Model) mouseSync(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	f := m.syncForm
+	if f == nil {
+		m.mode = modeNormal
+		return m, nil
+	}
+	if msg.Y == m.height-1 && msg.Button == tea.MouseButtonLeft {
+		return m.mouseKeyBar(msg.X)
+	}
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		if !f.editing {
+			f.moveCursor(-1)
+		}
+		return m, nil
+	case tea.MouseButtonWheelDown:
+		if !f.editing {
+			f.moveCursor(1)
+		}
+		return m, nil
+	case tea.MouseButtonLeft:
+	default:
+		return m, nil
+	}
+
+	bodyH, _ := m.bodyHeights()
+	box, rowsY, visibleFieldIdx := m.syncLayout(m.syncDialogWidth(), bodyH)
+	x, y, fgW, fgH := overlayRect(box, m.width, bodyH)
+	if msg.X <= x || msg.X >= x+fgW-1 || msg.Y < y || msg.Y >= y+fgH {
+		if f.editing {
+			m.commitSyncEdit()
+		}
+		return m, nil
+	}
+	row := msg.Y - (y + rowsY)
+	if row < 0 || row >= len(visibleFieldIdx) || visibleFieldIdx[row] < 0 {
+		return m, nil
+	}
+	if f.editing {
+		m.commitSyncEdit()
+	}
+	fs := f.fields()
+	fi := visibleFieldIdx[row]
+	f.cursor = fi
+	f.err = ""
+	cur := fs[fi]
+	switch cur.kind {
+	case kBool:
+		*cur.b = !*cur.b
+	case kEnum:
+		n := len(cur.vals)
+		*cur.enum = (*cur.enum + 1) % n
+		f.clampCursor()
+	case kText:
+		f.editing = true
+		f.input.SetValue(*cur.s)
+		f.input.CursorEnd()
+		f.input.Focus()
+	case kAction:
+		switch cur.act {
+		case "swap":
+			f.src, f.dst = f.dst, f.src
+		case "run":
+			return m, m.launchSync()
+		}
+	}
+	return m, nil
+}
+
 func (m *Model) syncView(w, maxH int) string {
+	box, _, _ := m.syncLayout(w, maxH)
+	return box
+}
+
+func (m *Model) syncLayout(w, maxH int) (box string, rowsY int, visibleFieldIdx []int) {
 	f := m.syncForm
 	inner := w - 6 // border + padding
 	labelW := 40
@@ -477,12 +573,14 @@ func (m *Model) syncView(w, maxH int) string {
 
 	fs := f.fields()
 	var rows []string
+	var fieldIdx []int
 	cursorRow := 0
 	for i, fd := range fs {
 		var line string
 		switch fd.kind {
 		case kHeader:
 			rows = append(rows, "", headerStyle.Render(fd.label))
+			fieldIdx = append(fieldIdx, -1, -1)
 			continue
 		case kBool:
 			box := "[ ]"
@@ -507,6 +605,7 @@ func (m *Model) syncView(w, maxH int) string {
 			line = fit(" "+fd.label, inner)
 			if fd.act == "run" {
 				rows = append(rows, "")
+				fieldIdx = append(fieldIdx, -1)
 			}
 		}
 		if i == f.cursor {
@@ -520,6 +619,7 @@ func (m *Model) syncView(w, maxH int) string {
 			line = valueStyle.Render(line)
 		}
 		rows = append(rows, line)
+		fieldIdx = append(fieldIdx, i)
 	}
 
 	_, _, cli, err := f.request()
@@ -557,10 +657,15 @@ func (m *Model) syncView(w, maxH int) string {
 			f.offset = len(rows) - avail
 		}
 		rows = rows[f.offset : f.offset+avail]
+		visibleFieldIdx = fieldIdx[f.offset : f.offset+avail]
 	} else {
 		f.offset = 0
+		visibleFieldIdx = fieldIdx
 	}
 
+	// dialogBox has top border (1) and Padding(0, 2) (0 top padding)
+	rowsY = 1 + len(head)
 	body := strings.Join(head, "\n") + "\n" + strings.Join(rows, "\n") + "\n" + strings.Join(foot, "\n")
-	return dialogBox.Padding(0, 2).Width(w - 2).Render(body)
+	box = dialogBox.Padding(0, 2).Width(w - 2).Render(body)
+	return box, rowsY, visibleFieldIdx
 }

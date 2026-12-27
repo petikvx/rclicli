@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/petikvx/rclicli/internal/rc"
 )
 
 type renamedMsg struct {
@@ -63,7 +65,11 @@ func (m *Model) askRename() tea.Cmd {
 				if err != nil {
 					return jobsStartedMsg{errs: []string{err.Error()}}
 				}
-				return jobsStartedMsg{started: map[int64]string{id: "rename " + src.String() + " → " + newName}}
+				return jobsStartedMsg{
+					started:     map[int64]string{id: "rename " + src.String() + " → " + newName},
+					cleanupDirs: map[int64]rc.Location{id: src},
+					focusDirs:   map[int64]jobFocus{id: {panel: i, loc: loc, name: newName}},
+				}
 			}
 		}
 		return func() tea.Msg {

@@ -14,13 +14,22 @@ import (
 	"github.com/petikvx/rclicli/internal/rc"
 )
 
+// jobFocus remembers which entry to place the cursor on once a job succeeds.
+type jobFocus struct {
+	panel int
+	loc   rc.Location
+	name  string
+}
+
 // job is an rc async job started by the app.
 type job struct {
-	id      int64
-	desc    string
-	started time.Time
-	status  rc.JobStatus
-	stats   rc.Stats
+	id         int64
+	desc       string
+	started    time.Time
+	status     rc.JobStatus
+	stats      rc.Stats
+	cleanupDir *rc.Location // removed if empty once MoveDir finishes successfully
+	focusDir   *jobFocus    // entry to focus once MoveDir (rename) finishes successfully
 }
 
 func (j *job) percent() int {
@@ -116,13 +125,16 @@ func fmtETA(eta *float64) string {
 	return (time.Duration(*eta) * time.Second).String()
 }
 
-// jobsView renders the job list full screen.
-func (m *Model) jobsView(w, h int) string {
-	innerW := w - 2
-	var lines []string
+// jobsViewLines builds the lines of the full-screen jobs view and maps each
+// visible line index to its job index (-1 for empty placeholder).
+func (m *Model) jobsViewLines(innerW, innerH int) (lines []string, lineJob []int) {
 	jobs := m.sortedJobs()
 	if len(jobs) == 0 {
-		lines = append(lines, dimStyle.Render(" aucun job"))
+		return []string{dimStyle.Render(" aucun job")}, []int{-1}
+	}
+	add := func(line string, jobIdx int) {
+		lines = append(lines, line)
+		lineJob = append(lineJob, jobIdx)
 	}
 	for i, j := range jobs {
 		state := j.state()
@@ -142,7 +154,7 @@ func (m *Model) jobsView(w, h int) string {
 		} else {
 			head = st.Render(head)
 		}
-		lines = append(lines, head)
+		add(head, i)
 		info := fmt.Sprintf("%3d%% %s/%s  %s/s  ETA %s  fichiers %d/%d",
 			j.percent(), humanSize(j.stats.Bytes), humanSize(j.stats.TotalBytes),
 			humanSize(int64(j.stats.Speed)), fmtETA(j.stats.ETA),
@@ -157,23 +169,58 @@ func (m *Model) jobsView(w, h int) string {
 			if j.stats.TotalTransfers > 0 || j.stats.Bytes > 0 {
 				info = fmt.Sprintf("%s transférés, %d fichier(s), %s", humanSize(j.stats.Bytes), j.stats.Transfers, info)
 			}
-			lines = append(lines, dimStyle.Render("      "+info))
+			add(dimStyle.Render("      "+info), i)
 		} else {
-			lines = append(lines, "      "+progressBar(j.percent(), barW)+" "+info)
+			add("      "+progressBar(j.percent(), barW)+" "+info, i)
 		}
 		if j.status.Error != "" {
-			lines = append(lines, errStyle.Render(fit("      "+j.status.Error, innerW)))
+			add(errStyle.Render(fit("      "+j.status.Error, innerW)), i)
 		}
 		for _, t := range j.stats.Transferring {
-			lines = append(lines, dimStyle.Render(fit(fmt.Sprintf("        %3d%% %s", t.Percentage, t.Name), innerW)))
+			add(dimStyle.Render(fit(fmt.Sprintf("        %3d%% %s", t.Percentage, t.Name), innerW)), i)
 		}
 	}
-	innerH := h - 2
 	if len(lines) > innerH {
 		lines = lines[:innerH]
+		lineJob = lineJob[:innerH]
 	}
+	return lines, lineJob
+}
+
+// jobsView renders the job list full screen.
+func (m *Model) jobsView(w, h int) string {
+	innerW, innerH := w-2, h-2
+	lines, _ := m.jobsViewLines(innerW, innerH)
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(borderActive).
 		Width(innerW).Height(innerH).Render(strings.Join(lines, "\n"))
+}
+
+func (m *Model) mouseJobs(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Y == m.height-1 && msg.Button == tea.MouseButtonLeft {
+		return m.mouseKeyBar(msg.X)
+	}
+	jobs := m.sortedJobs()
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		if m.jobCursor > 0 {
+			m.jobCursor--
+		}
+	case tea.MouseButtonWheelDown:
+		if m.jobCursor < len(jobs)-1 {
+			m.jobCursor++
+		}
+	case tea.MouseButtonLeft:
+		bodyH, _ := m.bodyHeights()
+		if bodyH < 3 || msg.Y < 1 || msg.Y >= bodyH-1 || msg.X <= 0 || msg.X >= m.width-1 {
+			return m, nil
+		}
+		_, lineJob := m.jobsViewLines(m.width-2, bodyH-2)
+		row := msg.Y - 1
+		if row >= 0 && row < len(lineJob) && lineJob[row] >= 0 {
+			m.jobCursor = lineJob[row]
+		}
+	}
+	return m, nil
 }
 
 // jobsSummary is the one-line summary shown in the status bar.
